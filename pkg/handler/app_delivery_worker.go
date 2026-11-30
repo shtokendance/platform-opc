@@ -162,6 +162,21 @@ func (h *Handler) executeAppDelivery(parent context.Context, attempt model.AppDe
 			fail(err.Error())
 			return
 		}
+		var resourceIDs []string
+		if attempt.ResourceIDsJSON != "" && json.Unmarshal([]byte(attempt.ResourceIDsJSON), &resourceIDs) != nil {
+			fail("approved deployment resources could not be read")
+			return
+		}
+		if err := h.ensureManualApplicationPostgres(ctx, attempt.AppSlug, approvedConfigs, resourceIDs); err != nil {
+			if write(map[string]any{"status": model.AppStatusFailed, "error_message": err.Error(), "delivery_step": "",
+				"delivery_failure_kind": "platform"}) == nil {
+				_ = h.storage.DeployDB().WithContext(ctx).Model(&model.DeployedApp{}).
+					Where("slug = ? AND current_version = 0", attempt.AppSlug).Updates(map[string]any{
+					"status": model.AppStatusFailed, "error_message": err.Error(),
+				}).Error
+			}
+			return
+		}
 		if err := client.EnsureCandidateAppRegistered(ctx, attempt.AppSlug); err != nil {
 			if time.Since(attempt.CreatedAt) >= deploymentBuildLimit {
 				fail("部署平台长时间不可用，正在结束本次任务")

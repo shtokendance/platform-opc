@@ -5,7 +5,6 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
-	"math/big"
 	"net"
 	"net/http"
 	"net/url"
@@ -16,10 +15,13 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"gorm.io/gorm"
 
 	"weknora-tokendance/pkg/model"
 )
+
+var errApplicationPostgresNameTaken = errors.New("应用数据库名称已被占用")
 
 func applicationPostgresTemplate(resource model.DeployResource) bool {
 	return resource.IsDefault && resource.SourceResourceID == "" &&
@@ -58,8 +60,12 @@ func postgresResourceURL(resource model.DeployResource) (*url.URL, error) {
 	}
 	return &url.URL{Scheme: "postgresql", Host: net.JoinHostPort(host, first(strconv.Itoa(port), "PGPORT", "DB_PORT")),
 		User:     url.UserPassword(user, first(resource.Password, "PGPASSWORD", "DB_PASSWORD", "POSTGRES_PASSWORD")),
-		Path:     "/" + first(resource.DatabaseName, "PGDATABASE", "DB_NAME", "POSTGRES_DB"),
+		Path:     "/" + first(resource.DatabaseName, "PGDATABASE", "DB_NAME", "DB_DATABASE", "POSTGRES_DB"),
 		RawQuery: url.Values{"sslmode": {first("prefer", "PGSSLMODE", "DB_SSLMODE")}}.Encode()}, nil
+}
+
+func applicationPostgresName(slug string) string {
+	return "app_" + strings.ReplaceAll(slug, "-", "_")
 }
 
 func newApplicationPostgres(slug, owner, allocationKey string, appID uuid.UUID, source model.DeployResource) (model.DeployResource, error) {
@@ -68,8 +74,7 @@ func newApplicationPostgres(slug, owner, allocationKey string, appID uuid.UUID, 
 		return model.DeployResource{}, err
 	}
 	id := strings.ReplaceAll(appID.String(), "-", "")
-	suffix := new(big.Int).SetBytes(appID[:]).Text(62)
-	name := "app_" + strings.ReplaceAll(slug[:min(len(slug), 63-5-22)], "-", "_") + "_" + suffix
+	name := applicationPostgresName(slug)
 	dsn.Path, dsn.RawPath = "/"+name, ""
 	query := dsn.Query()
 	query.Del("dbname")
@@ -191,6 +196,58 @@ func (h *Handler) canUseApplicationPostgres(ctx context.Context, slug, owner str
 	return err == nil && app.ID.String() == resource.ApplicationID && owner != "" && h.canManageApp(ctx, app, owner)
 }
 
+func (h *Handler) ensureManualApplicationPostgres(ctx context.Context, slug string, configs []model.AppConfigItem, resourceIDs []string) error {
+	keys := []string{"DB_NAME", "DB_DATABASE", "PGDATABASE", "POSTGRES_DB", "DATABASE_URL", "POSTGRES_URL", "DB_URL", "DB_DSN"}
+	if !slices.ContainsFunc(configs, func(item model.AppConfigItem) bool {
+		return item.ResourceID == "" && item.Value != "" && slices.Contains(keys, item.Key)
+	}) {
+		return nil
+	}
+	env, err := h.runtimeAppEnvironment(h.loadEffectiveOnlineResources(ctx), resourceIDs, configs)
+	if err != nil {
+		return err
+	}
+	values := make(map[string]string, len(env))
+	for _, item := range env {
+		values[item.Key] = item.Value
+	}
+	if values["DATABASE_URL"] == "" && values["POSTGRES_URL"] == "" && values["DB_URL"] == "" {
+		values["DATABASE_URL"] = values["DB_DSN"]
+	}
+	connection, err := postgresResourceURL(model.DeployResource{EnvVars: values})
+	if err != nil {
+		return nil
+	}
+	target, err := pgx.ParseConfig(connection.String())
+	if err != nil || target.Database != applicationPostgresName(slug) {
+		return nil
+	}
+	for _, source := range h.loadEffectiveDeployResources(ctx) {
+		if !source.Enabled || !applicationPostgresTemplate(source) || !h.isEnterpriseResourceAllowed(slug, source.ID) {
+			continue
+		}
+		dsn, err := postgresResourceURL(source)
+		if err != nil {
+			continue
+		}
+		admin, err := pgx.ParseConfig(dsn.String())
+		if err != nil || !strings.EqualFold(target.Host, admin.Host) || target.Port != admin.Port ||
+			target.User != admin.User || target.Password != admin.Password {
+			continue
+		}
+		app, err := h.storage.GetAppBySlug(ctx, slug)
+		if err != nil || app.ID == uuid.Nil {
+			return errors.New("无法核对应用身份，无法创建专属数据库")
+		}
+		resource, err := newApplicationPostgres(slug, app.CreatedBy, "", app.ID, source)
+		if err != nil {
+			return err
+		}
+		return h.ensureApplicationPostgres(ctx, resource)
+	}
+	return nil
+}
+
 func (h *Handler) ensureApplicationPostgres(ctx context.Context, resource model.DeployResource) error {
 	source, err := h.storage.GetDeployResourceByID(ctx, resource.SourceResourceID)
 	if err != nil || !source.Enabled {
@@ -214,13 +271,39 @@ func (h *Handler) ensureApplicationPostgres(ctx context.Context, resource model.
 	if _, err := conn.Exec(ctx, "SELECT pg_advisory_lock(hashtext($1))", resource.DatabaseName); err != nil {
 		return errors.New("无法锁定应用 PostgreSQL 分配")
 	}
-	var exists bool
-	if err := conn.QueryRow(ctx, "SELECT EXISTS (SELECT 1 FROM pg_database WHERE datname = $1)", resource.DatabaseName).Scan(&exists); err != nil {
+	var marker string
+	slugAndID := strings.TrimPrefix(resource.ID, "appdb-")
+	split := strings.LastIndex(slugAndID, "--")
+	if split >= 0 && slugAndID != resource.ID && resource.DatabaseName == applicationPostgresName(slugAndID[:split]) {
+		appID, err := uuid.Parse(resource.ApplicationID)
+		if err != nil || appID == uuid.Nil || slugAndID[split+2:] != strings.ReplaceAll(appID.String(), "-", "") {
+			return errors.New("无法核对应用专属数据库的所属应用")
+		}
+		marker = "opc:application:" + appID.String()
+	}
+
+	var storedMarker string
+	err = conn.QueryRow(ctx, "SELECT COALESCE(shobj_description(oid, 'pg_database'), '') FROM pg_database WHERE datname = $1", resource.DatabaseName).Scan(&storedMarker)
+	if err == nil {
+		if marker != "" && storedMarker != marker {
+			return fmt.Errorf("%w：%s 已存在且不属于当前应用", errApplicationPostgresNameTaken, resource.DatabaseName)
+		}
+		return nil
+	}
+	if !errors.Is(err, pgx.ErrNoRows) {
 		return errors.New("无法检查应用专属数据库")
 	}
-	if !exists {
-		if _, err := conn.Exec(ctx, "CREATE DATABASE "+pgx.Identifier{resource.DatabaseName}.Sanitize()); err != nil {
-			return errors.New("无法创建应用专属数据库，请核对平台数据库账号的建库权限")
+	identifier := pgx.Identifier{resource.DatabaseName}.Sanitize()
+	if _, err := conn.Exec(ctx, "CREATE DATABASE "+identifier); err != nil {
+		var pgErr *pgconn.PgError
+		if errors.As(err, &pgErr) && pgErr.Code == "42P04" {
+			return fmt.Errorf("%w：%s 已存在，请核对数据库归属", errApplicationPostgresNameTaken, resource.DatabaseName)
+		}
+		return errors.New("无法创建应用专属数据库，请核对平台数据库账号的建库权限")
+	}
+	if marker != "" {
+		if _, err := conn.Exec(ctx, "COMMENT ON DATABASE "+identifier+" IS '"+marker+"'"); err != nil {
+			return errors.New("数据库已创建，但无法登记所属应用，请联系管理员核对数据库归属")
 		}
 	}
 	return nil
