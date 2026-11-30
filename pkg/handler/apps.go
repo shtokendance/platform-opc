@@ -219,6 +219,9 @@ func (h *Handler) ListResources(c *gin.Context) {
 		if c.GetString(appOwnerKey) != "" && !h.isEnterpriseResourceAllowed(slug, res.ID) {
 			continue
 		}
+		if res.SourceResourceID != "" && (slug == "" || !h.canUseApplicationPostgres(c.Request.Context(), slug, c.GetString(appOwnerKey), res)) {
+			continue
+		}
 		idLower := strings.ToLower(strings.TrimSpace(res.ID))
 		// 过滤其他应用迁移生成的专属数据库记录 (db-<slug>)，防止干扰新应用分析
 		if strings.HasPrefix(idLower, "db-") && (slug == "" || idLower != "db-"+slug) {
@@ -245,17 +248,18 @@ func (h *Handler) ListResources(c *gin.Context) {
 		supportsAutoMigrate := isDedicatedDeliveryResource(slug, res.ID) && (tLower == "postgres" || tLower == "postgresql")
 
 		resources = append(resources, model.ResourceSummary{
-			ID:                    res.ID,
-			Name:                  res.Name,
-			Type:                  res.Type,
-			IsDefault:             res.IsDefault,
-			Host:                  res.Host,
-			Port:                  res.Port,
-			DatabaseName:          res.DatabaseName,
-			Description:           res.Description,
-			EnvKeys:               keys,
-			EnvPreview:            resourcePreview(res.EnvVars),
-			SupportsAutoMigration: supportsAutoMigrate,
+			ID:                      res.ID,
+			Name:                    res.Name,
+			Type:                    res.Type,
+			IsDefault:               res.IsDefault,
+			Host:                    res.Host,
+			Port:                    res.Port,
+			DatabaseName:            res.DatabaseName,
+			Description:             res.Description,
+			EnvKeys:                 keys,
+			EnvPreview:              resourcePreview(res.EnvVars),
+			SupportsAutoMigration:   supportsAutoMigrate,
+			ProvisionPerApplication: applicationPostgresTemplate(res),
 		})
 	}
 
@@ -386,6 +390,8 @@ func (h *Handler) PublishApp(c *gin.Context) {
 		return
 	}
 
+	effectiveResources := h.loadEffectiveOnlineResources(ctx)
+	var applicationDatabases []model.DeployResource
 	if c.GetString(appOwnerKey) != "" {
 		for _, id := range parsedResourceIDs {
 			if !h.isEnterpriseResourceAllowed(slug, id) || (id == "shared-oss-minio" && !h.appUsesResource(ctx, slug, id)) {
@@ -393,9 +399,24 @@ func (h *Handler) PublishApp(c *gin.Context) {
 				writeErrorEnvelope(c, 403, "DEPLOY_RESOURCE_FORBIDDEN", "所选资源未对企业应用开放")
 				return
 			}
+			resource, err := h.storage.GetDeployResourceByID(ctx, id)
+			if err != nil {
+				continue
+			}
+			if resource.SourceResourceID != "" {
+				if !h.canUseApplicationPostgres(ctx, slug, c.GetString(appOwnerKey), *resource) {
+					h.unlockDeploySlug(slug)
+					writeErrorEnvelope(c, http.StatusForbidden, "APP_POSTGRES_FORBIDDEN", "应用专属数据库不属于当前应用")
+					return
+				}
+				applicationDatabases = append(applicationDatabases, *resource)
+			} else if applicationPostgresTemplate(*resource) && !h.keepsExistingSharedPostgres(ctx, slug, id) {
+				h.unlockDeploySlug(slug)
+				writeErrorEnvelope(c, http.StatusConflict, "APP_POSTGRES_REQUIRED", "使用默认 PostgreSQL 前请分配应用专属数据库")
+				return
+			}
 		}
 	}
-	effectiveResources := h.loadEffectiveOnlineResources(c.Request.Context())
 	appURL := h.assignedAppURL(slug)
 	if existingApp, appErr := h.storage.GetAppBySlug(ctx, slug); appErr == nil && existingApp != nil {
 		parsedAppConfig = preservePreviousSecrets(existingApp.AppConfigJSON, parsedAppConfig)
@@ -682,8 +703,10 @@ func (h *Handler) PublishApp(c *gin.Context) {
 	var prevCatalogSkillID string
 	var prevSkillSynced bool
 	var prevCreatedBy string
+	var previousAppExists bool
 	appID := uuid.New()
 	if previous, err := h.storage.GetAppBySlug(ctx, slug); err == nil {
+		previousAppExists = true
 		appID = previous.ID
 		prevCatalogSkillID = previous.CatalogSkillID
 		prevSkillSynced = previous.SkillSynced
@@ -712,6 +735,21 @@ func (h *Handler) PublishApp(c *gin.Context) {
 		h.unlockDeploySlug(slug)
 		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "existing application state cannot be read"})
 		return
+	}
+	if len(applicationDatabases) > 0 && !previousAppExists {
+		appID, _ = uuid.Parse(applicationDatabases[0].ApplicationID)
+	}
+	for _, resource := range applicationDatabases {
+		if resource.ApplicationID != appID.String() || appID == uuid.Nil {
+			h.unlockDeploySlug(slug)
+			writeErrorEnvelope(c, http.StatusConflict, "APP_POSTGRES_CHANGED", "应用专属数据库分配已变化，请重新确认")
+			return
+		}
+		if err := h.ensureApplicationPostgres(ctx, resource); err != nil {
+			h.unlockDeploySlug(slug)
+			writeErrorEnvelope(c, http.StatusServiceUnavailable, "APP_POSTGRES_UNAVAILABLE", err.Error())
+			return
+		}
 	}
 	if err := h.resolveVolumeResources(ctx, slug, appID, c.GetString(appOwnerKey) != "", storageMounts, previousMounts, effectiveResources); err != nil {
 		h.unlockDeploySlug(slug)
@@ -1234,6 +1272,25 @@ func (h *Handler) GetApp(c *gin.Context) {
 		_ = json.Unmarshal([]byte(app.ResourceIDsJSON), &ids)
 		var err error
 		view.AppConfig, err = h.appConfigValues(onlineResources, ids, configs)
+		if err == nil {
+			var runtimeResources []config.OnlineResourceConfig
+			runtimeResources, err = h.applicationRuntimeResources(ctx, app, onlineResources, ids)
+			for i := range view.AppConfig {
+				item := &view.AppConfig[i]
+				if item.ValueSource != "resource" || item.EffectiveValue != "" {
+					continue
+				}
+				for _, resource := range runtimeResources {
+					if resource.ID == item.ResourceID && resource.Type == objectStorageResourceType ||
+						item.ResourceID == "" && slices.Contains(ids, resource.ID) && resource.ID != "shared-oss-minio" && resource.ID != "minio-knowledge" {
+						item.EffectiveValue = resource.EnvVars[resourceEnvKey(*item)]
+						if item.EffectiveValue != "" {
+							break
+						}
+					}
+				}
+			}
+		}
 		if err != nil {
 			c.JSON(http.StatusServiceUnavailable, gin.H{"error": err.Error()})
 			return
@@ -1351,6 +1408,12 @@ func (h *Handler) UpdateAppConfig(c *gin.Context) {
 		for _, id := range req.ResourceIDs {
 			if !h.isEnterpriseResourceAllowed(slug, id) || (id == "shared-oss-minio" && !h.appUsesResource(ctx, slug, id)) {
 				writeErrorEnvelope(c, 403, "DEPLOY_RESOURCE_FORBIDDEN", "所选资源未对企业应用开放")
+				return
+			}
+			if resource, err := h.storage.GetDeployResourceByID(ctx, id); err == nil &&
+				(!h.canUseApplicationPostgres(ctx, slug, c.GetString(appOwnerKey), *resource) ||
+					(applicationPostgresTemplate(*resource) && !h.keepsExistingSharedPostgres(ctx, slug, id))) {
+				writeErrorEnvelope(c, 400, "APP_POSTGRES_REQUIRED", "请通过应用发布流程分配专属 PostgreSQL 数据库")
 				return
 			}
 		}

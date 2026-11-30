@@ -520,6 +520,15 @@ func (s *Storage) DeleteAppBySlug(ctx context.Context, slug string) error {
 	_ = db.AutoMigrate(&model.DeployedApp{}, &model.AppDeploymentVersion{}, &model.AppAdmin{})
 
 	return db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if tx.Migrator().HasColumn(&model.DeployResource{}, "application_id") {
+			var app model.DeployedApp
+			if err := tx.Select("id").Where("slug = ?", slug).First(&app).Error; err != nil {
+				return err
+			}
+			if err := tx.Where("application_id = ? AND source_resource_id <> ''", app.ID.String()).Delete(&model.DeployResource{}).Error; err != nil {
+				return err
+			}
+		}
 		_ = tx.Where("app_slug = ?", slug).Delete(&model.AppAdmin{}).Error
 		// 1. 删除历史版本表 app_deployment_versions
 		_ = tx.Where("app_slug = ?", slug).Delete(&model.AppDeploymentVersion{}).Error
@@ -1090,7 +1099,7 @@ func ensureDefaultDeployResourcesPerType(ctx context.Context, db *gorm.DB) {
 
 	byType := make(map[string][]model.DeployResource)
 	for _, r := range all {
-		if strings.HasPrefix(strings.ToLower(strings.TrimSpace(r.ID)), "db-") {
+		if id := strings.ToLower(strings.TrimSpace(r.ID)); strings.HasPrefix(id, "db-") || strings.HasPrefix(id, "appdb-") {
 			if r.IsDefault {
 				_ = db.WithContext(ctx).Model(&model.DeployResource{}).Where("id = ?", r.ID).Update("is_default", false).Error
 			}
@@ -1188,7 +1197,7 @@ func (s *Storage) UpsertDeployResource(ctx context.Context, res *model.DeployRes
 	res.EnvVarsJSON = string(envBytes)
 	res.UpdatedAt = time.Now()
 
-	if strings.HasPrefix(strings.ToLower(strings.TrimSpace(res.ID)), "db-") {
+	if id := strings.ToLower(strings.TrimSpace(res.ID)); strings.HasPrefix(id, "db-") || strings.HasPrefix(id, "appdb-") {
 		res.IsDefault = false
 	} else if res.IsDefault {
 		typeGroup := normalizeDeployResourceTypeGroup(res.Type)

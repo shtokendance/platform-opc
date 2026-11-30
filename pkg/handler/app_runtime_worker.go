@@ -2,9 +2,12 @@ package handler
 
 import (
 	"context"
+	"encoding/json"
 	"log"
+	"slices"
 	"time"
 
+	"github.com/google/uuid"
 	"gorm.io/gorm"
 
 	"weknora-tokendance/pkg/model"
@@ -64,6 +67,14 @@ func (h *Handler) runAppRuntimeOperation(parent context.Context, operation model
 	}
 	changes := map[string]string{}
 	previous := map[string]string{}
+	resourceIDs := version.ResourceIDsJSON
+	dataBindingDigests := version.DataBindingDigestsJSON
+	port := version.ContainerPort
+	if operation.ContainerPort != 0 {
+		port = operation.ContainerPort
+	}
+	oldEnv, newEnv := []model.AppConfigItem(nil), []model.AppConfigItem(nil)
+	var mounts []model.AppStorageMount
 	if operation.Kind != "restart" {
 		oldItems, oldErr := runtimeConfigItems(version.AppConfigJSON)
 		newItems, newErr := runtimeConfigItems(operation.ConfigJSON)
@@ -71,19 +82,54 @@ func (h *Handler) runAppRuntimeOperation(parent context.Context, operation model
 			update("unknown", "暂时无法读取配置，操作状态待确认", operation.Submitted)
 			return
 		}
-		oldItems, oldErr = h.openAppConfig(oldItems)
-		newItems, newErr = h.openAppConfig(newItems)
+		if operation.ResourceIDsJSON != "" {
+			resourceIDs = operation.ResourceIDsJSON
+		}
+		var oldIDs, newIDs []string
+		if (version.ResourceIDsJSON != "" && json.Unmarshal([]byte(version.ResourceIDsJSON), &oldIDs) != nil) ||
+			(resourceIDs != "" && json.Unmarshal([]byte(resourceIDs), &newIDs) != nil) {
+			update("unknown", "暂时无法读取资源配置，操作状态待确认", operation.Submitted)
+			return
+		}
+		resources := h.loadEffectiveOnlineResources(ctx)
+		runtimeResources, resourceErr := h.applicationRuntimeResources(ctx, app, resources, append(append([]string(nil), oldIDs...), newIDs...))
+		if resourceErr != nil {
+			update("unknown", "暂时无法解析应用资源配置", operation.Submitted)
+			return
+		}
+		if port != version.ContainerPort {
+			if version.StorageMountsJSON != "" && json.Unmarshal([]byte(version.StorageMountsJSON), &mounts) != nil {
+				update("unknown", "暂时无法读取应用挂载", operation.Submitted)
+				return
+			}
+		}
+		if dataBindingDigests != "" {
+			dataBindingDigests = declaredDataResourceDigests(newItems, resources)
+		}
+		oldItems, oldErr = h.runtimeAppEnvironment(runtimeResources, oldIDs, oldItems)
+		newItems, newErr = h.runtimeAppEnvironment(runtimeResources, newIDs, newItems)
 		if oldErr != nil || newErr != nil {
 			update("unknown", "暂时无法读取配置，操作状态待确认", operation.Submitted)
 			return
 		}
-		for i, item := range oldItems {
-			if i >= len(newItems) || newItems[i].Key != item.Key {
-				update("unknown", "配置记录不一致，操作状态待确认", operation.Submitted)
-				return
+		oldEnv, newEnv = oldItems, newItems
+		if port != version.ContainerPort && version.DeliveryRevision == uuid.Nil {
+			oldEnv = appendStorageMountEnvVars(app.Slug, slices.Clone(oldItems), mounts, resources)
+			newEnv = appendStorageMountEnvVars(app.Slug, slices.Clone(newItems), mounts, resources)
+		}
+		oldValues, newValues := make(map[string]string), make(map[string]string)
+		for _, item := range oldItems {
+			oldValues[item.Key] = item.Value
+		}
+		for _, item := range newItems {
+			newValues[item.Key] = item.Value
+			if oldValues[item.Key] != item.Value {
+				previous[item.Key], changes[item.Key] = oldValues[item.Key], item.Value
 			}
-			if newItems[i].Value != item.Value {
-				previous[item.Key], changes[item.Key] = item.Value, newItems[i].Value
+		}
+		for key, value := range oldValues {
+			if _, exists := newValues[key]; !exists {
+				previous[key], changes[key] = value, ""
 			}
 		}
 	}
@@ -92,6 +138,12 @@ func (h *Handler) runAppRuntimeOperation(parent context.Context, operation model
 		if operation.State == "pending" || operation.State == "restarting" {
 			if !update("restarting", "正在重启应用", operation.Submitted) {
 				return
+			}
+			if port != version.ContainerPort {
+				if err := h.caproverClient.UpdateAppConfigAndEnv(ctx, app.Slug, port, newEnv, mounts); err != nil {
+					update("recovery_unknown", "暂时无法确认新端口是否生效，请重新检查并恢复", true)
+					return
+				}
 			}
 			if err := h.submitRuntimeRestart(ctx, operation, operation.ID.String(), changes); err != nil {
 				update("unknown", "暂时无法确认重启请求是否已生效，请重新检查", false)
@@ -111,14 +163,14 @@ func (h *Handler) runAppRuntimeOperation(parent context.Context, operation model
 				active := tx.Model(&model.AppDeploymentVersion{}).
 					Where("id = ? AND is_active = ? AND config_revision = ?", version.ID, true, operation.BaseRevision).
 					Updates(map[string]any{"config_revision": operation.ConfigRevision, "app_config_json": operation.ConfigJSON,
-						"deployment_snapshot_sha": operation.SnapshotSHA})
+						"deployment_snapshot_sha": operation.SnapshotSHA, "resource_ids_json": resourceIDs, "data_binding_digests_json": dataBindingDigests, "container_port": port})
 				if active.Error != nil {
 					return active.Error
 				}
 				if active.RowsAffected != 1 {
 					return gorm.ErrRecordNotFound
 				}
-				if err := tx.Model(&model.DeployedApp{}).Where("id = ?", app.ID).Update("app_config_json", operation.ConfigJSON).Error; err != nil {
+				if err := tx.Model(&model.DeployedApp{}).Where("id = ?", app.ID).Updates(map[string]any{"app_config_json": operation.ConfigJSON, "resource_ids_json": resourceIDs, "container_port": port}).Error; err != nil {
 					return err
 				}
 				return tx.Model(&model.AppRuntimeOperation{}).Where("id = ? AND lease_until = ?", operation.ID, lease).
@@ -141,6 +193,12 @@ func (h *Handler) runAppRuntimeOperation(parent context.Context, operation model
 			return
 		}
 		if !update("restoring", "新配置未能启动应用，正在恢复上一次生效的配置", true) {
+			return
+		}
+	}
+	if port != version.ContainerPort {
+		if err := h.caproverClient.UpdateAppConfigAndEnv(ctx, app.Slug, version.ContainerPort, oldEnv, mounts); err != nil {
+			update("recovery_unknown", "暂时无法确认上一端口配置是否恢复，请重新检查", true)
 			return
 		}
 	}

@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"slices"
@@ -9,6 +10,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"gorm.io/gorm"
 	"weknora-tokendance/config"
+	"weknora-tokendance/pkg/deploy"
 	"weknora-tokendance/pkg/model"
 )
 
@@ -45,6 +47,11 @@ func (h *Handler) PreviewAppConfigValues(c *gin.Context) {
 			c.JSON(http.StatusForbidden, gin.H{"error": "configuration binding is not available for this application"})
 			return
 		}
+		if resource, err := h.storage.GetDeployResourceByID(c.Request.Context(), binding.ResourceID); err == nil &&
+			!h.canUseApplicationPostgres(c.Request.Context(), slug, owner, *resource) {
+			c.JSON(http.StatusForbidden, gin.H{"error": "configuration binding is not available for this application"})
+			return
+		}
 		i := slices.IndexFunc(resources, func(r config.OnlineResourceConfig) bool { return r.ID == binding.ResourceID })
 		if i < 0 || resources[i].Type == objectStorageResourceType || isVolumeResource(resources[i].Type) {
 			continue
@@ -73,6 +80,25 @@ func (h *Handler) appConfigValues(resources []config.OnlineResourceConfig, ids [
 		if index >= 0 {
 			item.EffectiveValue = resources[index].EnvVars[resourceEnvKey(*item)]
 		}
+	}
+	return out, nil
+}
+
+func (h *Handler) applicationRuntimeResources(ctx context.Context, app *model.DeployedApp, resources []config.OnlineResourceConfig, ids []string) ([]config.OnlineResourceConfig, error) {
+	out := slices.Clone(resources)
+	for i := range out {
+		if out[i].Type != objectStorageResourceType || !slices.Contains(ids, out[i].ID) {
+			continue
+		}
+		resource, err := h.storage.GetDeployResourceByID(ctx, out[i].ID)
+		if err != nil {
+			return nil, err
+		}
+		cfg, err := managedObjectResourceConfig(resource)
+		if err != nil {
+			return nil, err
+		}
+		out[i].EnvVars = deploy.ApplicationBucketEnvironment(cfg, out[i].ID, app.ID.String())
 	}
 	return out, nil
 }

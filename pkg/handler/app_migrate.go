@@ -250,6 +250,10 @@ func (h *Handler) MigrateAppData(c *gin.Context) {
 				break
 			}
 		}
+		if strings.HasPrefix(req.TargetResourceID, "appdb-") && (matched == nil || !isDedicatedDeliveryResource(slug, req.TargetResourceID)) {
+			c.JSON(http.StatusBadRequest, gin.H{"code": -1, "message": "目标数据库不属于该应用"})
+			return
+		}
 	}
 	if matched == nil {
 		for i := range resources {
@@ -308,6 +312,14 @@ func (h *Handler) MigrateAppData(c *gin.Context) {
 
 	// 处理关系型数据库（Postgres / MySQL -> 服务端数据库）结构与数据迁移
 	dbName := sanitizeDatabaseNameForSlug(slug, req.DatabaseName)
+	managedTarget := matched != nil && matched.SourceResourceID != ""
+	if managedTarget {
+		if targetType != "postgres" || (req.DatabaseName != "" && req.DatabaseName != matched.DatabaseName) {
+			c.JSON(http.StatusBadRequest, gin.H{"code": -1, "message": "请选择该应用已分配的 PostgreSQL 库名"})
+			return
+		}
+		dbName = matched.DatabaseName
+	}
 	targetDB, connEnv, resourceID, err := h.openTargetAppDatabase(ctx, slug, dbName, matched)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"code": -1, "message": fmt.Sprintf("连接或创建服务端目标数据库失败: %v", err)})
@@ -454,7 +466,7 @@ func (h *Handler) MigrateAppData(c *gin.Context) {
 
 	// 将为该应用创建的专属数据库注册/更新为专属资源，便于应用绑定与后续运维查看
 	dedicatedResID := fmt.Sprintf("db-%s", slug)
-	if matched != nil {
+	if matched != nil && !managedTarget {
 		dedicatedRes := *matched
 		dedicatedRes.ID = dedicatedResID
 		dedicatedRes.Name = fmt.Sprintf("%s 专属数据库 (%s)", slug, dbName)
@@ -484,6 +496,19 @@ func (h *Handler) MigrateAppData(c *gin.Context) {
 }
 
 func (h *Handler) openTargetAppDatabase(ctx context.Context, slug, dbName string, matched *model.DeployResource) (*gorm.DB, map[string]string, string, error) {
+	if matched != nil && matched.SourceResourceID != "" {
+		if !isDedicatedDeliveryResource(slug, matched.ID) || matched.DatabaseName != dbName {
+			return nil, nil, "", fmt.Errorf("目标数据库不属于该应用")
+		}
+		if err := h.ensureApplicationPostgres(ctx, *matched); err != nil {
+			return nil, nil, "", err
+		}
+		db, err := gorm.Open(postgres.Open(matched.EnvVars["DATABASE_URL"]), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
+		if err != nil {
+			return nil, nil, "", fmt.Errorf("无法连接应用专属 PostgreSQL")
+		}
+		return db, matched.EnvVars, matched.ID, nil
+	}
 	host := ""
 	port := 5432
 	user := ""
