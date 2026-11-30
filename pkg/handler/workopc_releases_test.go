@@ -51,6 +51,7 @@ func setupWorkOPCTestRouter(t *testing.T) (*gin.Engine, *storage.Storage) {
 	r := gin.New()
 
 	r.GET("/workopc/download/latest.json", h.PublicLatestJSON)
+	r.GET("/workopc/download/links", h.PublicDownloadLinks)
 	r.GET("/workopc/update/changelog", h.PublicChangelog)
 	r.GET("/workopc/download/:target", h.PublicDownloadTarget)
 	r.HEAD("/workopc/download/:target", h.PublicDownloadTarget)
@@ -351,5 +352,112 @@ func TestWorkOPCFeedFallsBackPerTargetWhenLatestLacksPlatform(t *testing.T) {
 	r.ServeHTTP(winDlRec, httptest.NewRequest(http.MethodGet, "/workopc/download/win-x64", nil))
 	if winDlRec.Code != http.StatusOK || winDlRec.Body.String() != "old-exe" {
 		t.Fatalf("expected win download fallback to old-exe, got %d %q", winDlRec.Code, winDlRec.Body.String())
+	}
+}
+
+func TestWorkOPCDownloadLinksPreferZipForWindowsWithExeFallback(t *testing.T) {
+	r, _ := setupWorkOPCTestRouter(t)
+
+	createBody := `{"version":"0.3.0","channel":"stable","release_notes":"links test"}`
+	req := httptest.NewRequest(http.MethodPost, "/admin/api/workopc/releases", strings.NewReader(createBody))
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	r.ServeHTTP(rec, req)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create release failed: %d %s", rec.Code, rec.Body.String())
+	}
+	var createResp struct {
+		Data struct {
+			ID string `json:"id"`
+		} `json:"data"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &createResp)
+	releaseID := createResp.Data.ID
+
+	dmgBytes := []byte("links-mac-dmg")
+	exeBytes := []byte("links-win-exe")
+	zipBytes := []byte("links-win-zip")
+
+	uploadTestArtifact(t, r, releaseID, "mac-arm64", "dmg", "WorkOPC-0.3.0-mac-arm64.dmg", dmgBytes)
+	uploadTestArtifact(t, r, releaseID, "win-x64", "exe", "WorkOPC-0.3.0-win-x64.exe", exeBytes)
+
+	pubRec := httptest.NewRecorder()
+	r.ServeHTTP(pubRec, httptest.NewRequest(http.MethodPost, "/admin/api/workopc/releases/"+releaseID+"/publish", nil))
+	if pubRec.Code != http.StatusOK {
+		t.Fatalf("publish failed: %d %s", pubRec.Code, pubRec.Body.String())
+	}
+
+	type linkItem struct {
+		Target  string `json:"target"`
+		Kind    string `json:"kind"`
+		URL     string `json:"url"`
+		Version string `json:"version"`
+	}
+	readLinks := func() (string, map[string]linkItem, string) {
+		rec := httptest.NewRecorder()
+		r.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/workopc/download/links", nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("links failed: %d %s", rec.Code, rec.Body.String())
+		}
+		var resp struct {
+			Code int `json:"code"`
+			Data struct {
+				Version   string     `json:"version"`
+				Downloads []linkItem `json:"downloads"`
+			} `json:"data"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("unmarshal links: %v body=%s", err, rec.Body.String())
+		}
+		out := map[string]linkItem{}
+		for _, d := range resp.Data.Downloads {
+			out[d.Target] = d
+		}
+		return resp.Data.Version, out, rec.Header().Get("Access-Control-Allow-Origin")
+	}
+
+	version, links, cors := readLinks()
+	if cors != "*" {
+		t.Fatalf("links missing CORS header, got %q", cors)
+	}
+	if version != "0.3.0" {
+		t.Fatalf("expected top-level version 0.3.0, got %q", version)
+	}
+	if d, ok := links["mac-arm64"]; !ok || d.Kind != "dmg" || d.URL != "https://aiwork.benlai.com/workopc/download/mac-arm64" || d.Version != "0.3.0" {
+		t.Fatalf("unexpected mac link: %+v", d)
+	}
+	if d, ok := links["win-x64"]; !ok || d.Kind != "exe" || d.URL != "https://aiwork.benlai.com/workopc/download/win-x64" {
+		t.Fatalf("expected win fallback to exe, got %+v", d)
+	}
+
+	uploadTestArtifact(t, r, releaseID, "win-x64", "zip", "WorkOPC-0.3.0-win-x64.zip", zipBytes)
+
+	_, links2, _ := readLinks()
+	if d, ok := links2["win-x64"]; !ok || d.Kind != "zip" || d.URL != "https://aiwork.benlai.com/workopc/download/win-x64?kind=zip" {
+		t.Fatalf("expected win zip link, got %+v", d)
+	}
+
+	zipDl := httptest.NewRecorder()
+	r.ServeHTTP(zipDl, httptest.NewRequest(http.MethodGet, "/workopc/download/win-x64?kind=zip", nil))
+	if zipDl.Code != http.StatusOK || !bytes.Equal(zipDl.Body.Bytes(), zipBytes) {
+		t.Fatalf("kind=zip download failed: %d %q", zipDl.Code, zipDl.Body.String())
+	}
+
+	exeDl := httptest.NewRecorder()
+	r.ServeHTTP(exeDl, httptest.NewRequest(http.MethodGet, "/workopc/download/win-x64", nil))
+	if exeDl.Code != http.StatusOK || !bytes.Equal(exeDl.Body.Bytes(), exeBytes) {
+		t.Fatalf("default win download should serve exe: %d %q", exeDl.Code, exeDl.Body.String())
+	}
+
+	badKind := httptest.NewRecorder()
+	r.ServeHTTP(badKind, httptest.NewRequest(http.MethodGet, "/workopc/download/win-x64?kind=blockmap", nil))
+	if badKind.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid kind, got %d", badKind.Code)
+	}
+
+	badChannel := httptest.NewRecorder()
+	r.ServeHTTP(badChannel, httptest.NewRequest(http.MethodGet, "/workopc/download/links?channel=beta", nil))
+	if badChannel.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid channel, got %d", badChannel.Code)
 	}
 }

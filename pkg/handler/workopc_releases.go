@@ -55,6 +55,11 @@ var (
 		"exe":          true,
 		"exe_blockmap": true,
 	}
+	validWorkOPCDownloadKinds = map[string]bool{
+		"dmg": true,
+		"zip": true,
+		"exe": true,
+	}
 )
 
 func (h *WorkOPCHandler) publicBaseURL(c *gin.Context) string {
@@ -653,6 +658,89 @@ func (h *WorkOPCHandler) PublicLatestJSON(c *gin.Context) {
 	})
 }
 
+type workOPCDownloadLink struct {
+	Target    string `json:"target"`
+	Kind      string `json:"kind"`
+	Filename  string `json:"filename"`
+	Version   string `json:"version"`
+	SizeBytes int64  `json:"size_bytes"`
+	SHA256    string `json:"sha256"`
+	URL       string `json:"url"`
+}
+
+func (h *WorkOPCHandler) PublicDownloadLinks(c *gin.Context) {
+	ctx := c.Request.Context()
+	channel := strings.TrimSpace(strings.ToLower(c.Query("channel")))
+	if channel == "" {
+		channel = "stable"
+	}
+	if !validWorkOPCChannels[channel] {
+		c.JSON(http.StatusBadRequest, gin.H{"code": -1, "message": "invalid channel"})
+		return
+	}
+
+	preferred := []struct {
+		target string
+		kinds  []string
+	}{
+		{"mac-arm64", []string{"dmg"}},
+		{"mac-x64", []string{"dmg"}},
+		{"win-x64", []string{"zip", "exe"}},
+	}
+
+	base := h.publicBaseURL(c)
+	links := make([]workOPCDownloadLink, 0, len(preferred))
+	version := ""
+	var publishedAt *time.Time
+	for _, p := range preferred {
+		var rel *model.WorkOPCRelease
+		var art *model.WorkOPCReleaseArtifact
+		for _, kind := range p.kinds {
+			r, a, err := h.resolveReleaseForTarget(ctx, channel, p.target, kind)
+			if err == nil && a != nil {
+				rel, art = r, a
+				break
+			}
+			if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+				c.JSON(http.StatusInternalServerError, gin.H{"code": -1, "message": err.Error()})
+				return
+			}
+		}
+		if art == nil {
+			continue
+		}
+		if version == "" {
+			version = rel.Version
+			publishedAt = rel.PublishedAt
+		}
+		downloadURL := fmt.Sprintf("%s/workopc/download/%s", base, p.target)
+		if art.Kind != workOPCInstallerKind(p.target) {
+			downloadURL += "?kind=" + art.Kind
+		}
+		links = append(links, workOPCDownloadLink{
+			Target:    p.target,
+			Kind:      art.Kind,
+			Filename:  art.Filename,
+			Version:   rel.Version,
+			SizeBytes: art.SizeBytes,
+			SHA256:    art.SHA256,
+			URL:       downloadURL,
+		})
+	}
+
+	c.Header("Access-Control-Allow-Origin", "*")
+	c.Header("Cache-Control", "no-cache, max-age=0")
+	c.JSON(http.StatusOK, gin.H{
+		"code": 0,
+		"data": gin.H{
+			"channel":      channel,
+			"version":      version,
+			"published_at": publishedAt,
+			"downloads":    links,
+		},
+	})
+}
+
 func (h *WorkOPCHandler) PublicChangelog(c *gin.Context) {
 	channel := strings.TrimSpace(strings.ToLower(c.Query("channel")))
 	if channel != "" && !validWorkOPCChannels[channel] {
@@ -697,8 +785,16 @@ func (h *WorkOPCHandler) PublicDownloadTarget(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"code": -1, "message": "invalid channel"})
 		return
 	}
+	kind := strings.TrimSpace(strings.ToLower(c.Query("kind")))
+	if kind == "" {
+		kind = workOPCInstallerKind(target)
+	}
+	if !validWorkOPCDownloadKinds[kind] {
+		c.JSON(http.StatusBadRequest, gin.H{"code": -1, "message": "invalid kind"})
+		return
+	}
 
-	rel, _, err := h.resolveReleaseForTarget(ctx, channel, target, workOPCInstallerKind(target))
+	rel, _, err := h.resolveReleaseForTarget(ctx, channel, target, kind)
 	if err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			c.JSON(http.StatusNotFound, gin.H{"code": -1, "message": "no published release"})
@@ -709,7 +805,7 @@ func (h *WorkOPCHandler) PublicDownloadTarget(c *gin.Context) {
 	}
 
 	c.Header("Cache-Control", "no-cache, max-age=0")
-	h.serveWorkOPCInstaller(c, rel, target, "")
+	h.serveWorkOPCInstaller(c, rel, target, kind, "")
 }
 
 func (h *WorkOPCHandler) PublicDownloadReleaseInstaller(c *gin.Context) {
@@ -733,12 +829,11 @@ func (h *WorkOPCHandler) PublicDownloadReleaseInstaller(c *gin.Context) {
 		c.Status(http.StatusNotFound)
 		return
 	}
-	h.serveWorkOPCInstaller(c, release, target, filename)
+	h.serveWorkOPCInstaller(c, release, target, workOPCInstallerKind(target), filename)
 }
 
-func (h *WorkOPCHandler) serveWorkOPCInstaller(c *gin.Context, rel *model.WorkOPCRelease, target, filename string) {
+func (h *WorkOPCHandler) serveWorkOPCInstaller(c *gin.Context, rel *model.WorkOPCRelease, target, kind, filename string) {
 	ctx := c.Request.Context()
-	kind := workOPCInstallerKind(target)
 	for i := range rel.Artifacts {
 		chosen := &rel.Artifacts[i]
 		if chosen.Target != target || chosen.Kind != kind {
