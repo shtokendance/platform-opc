@@ -35,7 +35,8 @@ func TestPrepareApplicationPostgresKeepsSharedCredentialsAndAllocatesDistinctNam
 	}
 	first := prepare("sample-app")
 	second := prepare("sample-beta")
-	if first.ID == second.ID || first.DatabaseName == second.DatabaseName || !strings.HasPrefix(first.DatabaseName, "app_sample_app_") || prepare("sample-app").ID != first.ID {
+	if first.ID == second.ID || first.DatabaseName == second.DatabaseName || !strings.HasPrefix(first.DatabaseName, "app_sample_app_") ||
+		len(strings.TrimPrefix(first.DatabaseName, "app_sample_app_")) > 22 || prepare("sample-app").ID != first.ID {
 		t.Fatalf("application databases were not allocated independently: %q and %q", first.DatabaseName, second.DatabaseName)
 	}
 	resource, err := h.storage.GetDeployResourceByID(t.Context(), first.ID)

@@ -33,16 +33,21 @@ var slugRegex = regexp.MustCompile(`^[a-z][a-z0-9-]{2,39}$`)
 
 // CheckSlugRequest 校验标识请求体
 type CheckSlugRequest struct {
-	Slug string `json:"slug" binding:"required"`
+	Slug          string `json:"slug" binding:"required"`
+	Name          string `json:"name"`
+	ReservationID string `json:"reservation_id"`
+	Release       bool   `json:"release"`
+	Renew         bool   `json:"renew"`
 }
 
 // CheckSlugResponse 校验标识响应体
 type CheckSlugResponse struct {
-	Available bool   `json:"available"`
-	Slug      string `json:"slug"`
-	AppURL    string `json:"app_url"`
-	SkillName string `json:"skill_name"`
-	Message   string `json:"message,omitempty"`
+	Available     bool   `json:"available"`
+	Slug          string `json:"slug"`
+	AppURL        string `json:"app_url"`
+	SkillName     string `json:"skill_name"`
+	Message       string `json:"message,omitempty"`
+	ReservationID string `json:"reservation_id,omitempty"`
 }
 
 // AppDetailResponse 单个应用详情响应
@@ -162,20 +167,92 @@ func (h *Handler) CheckSlug(c *gin.Context) {
 		return
 	}
 
-	available, err := h.storage.CheckSlugAvailable(c.Request.Context(), slug)
+	ctx := c.Request.Context()
+	response := CheckSlugResponse{Slug: slug, AppURL: h.assignedAppURL(slug), SkillName: "app-" + slug}
+	if req.ReservationID != "" {
+		owner := c.GetString(appOwnerKey)
+		id, err := uuid.Parse(req.ReservationID)
+		name := strings.TrimSpace(req.Name)
+		if owner == "" || err != nil || id == uuid.Nil || req.Release && req.Renew ||
+			(!req.Release && !req.Renew && (name == "" || len([]rune(name)) > 128)) {
+			writeErrorEnvelope(c, http.StatusBadRequest, "APP_RESERVATION_INVALID", "应用草稿信息无效")
+			return
+		}
+		if req.Release {
+			existing, err := h.storage.GetAppBySlug(ctx, slug)
+			if errors.Is(err, gorm.ErrRecordNotFound) || (existing != nil &&
+				(existing.CreatedBy != owner || existing.ReservationID != id.String() || existing.Status != model.AppStatusDraft)) {
+				c.JSON(http.StatusOK, gin.H{})
+				return
+			}
+			if err == nil {
+				err = h.storage.DeleteAppDraft(ctx, existing)
+			}
+			if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+				writeErrorEnvelope(c, http.StatusServiceUnavailable, "APP_RESERVATION_UNAVAILABLE", "暂时无法释放应用标识")
+				return
+			}
+			c.JSON(http.StatusOK, gin.H{})
+			return
+		}
+		if req.Renew {
+			if h.checkInitialAppReservation(c, slug, id.String()) {
+				response.Available = true
+				response.ReservationID = id.String()
+				c.JSON(http.StatusOK, response)
+			}
+			return
+		}
+		response.Available, err = h.storage.ReserveAppSlug(ctx, &model.DeployedApp{
+			ID: uuid.New(), Slug: slug, Name: name, CreatedBy: owner, Status: model.AppStatusDraft,
+			AppURL: response.AppURL, SkillName: response.SkillName, ReservationID: id.String(),
+		}, time.Now())
+		if err != nil {
+			writeErrorEnvelope(c, http.StatusServiceUnavailable, "APP_RESERVATION_UNAVAILABLE", "暂时无法占用应用标识")
+			return
+		}
+		if response.Available {
+			response.ReservationID = id.String()
+		}
+		c.JSON(http.StatusOK, response)
+		return
+	}
+	available, err := h.storage.CheckSlugAvailable(ctx, slug)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": fmt.Sprintf("check slug: %v", err)})
 		return
 	}
 
-	skillName := fmt.Sprintf("app-%s", slug)
+	response.Available = available
+	c.JSON(http.StatusOK, response)
+}
 
-	c.JSON(http.StatusOK, CheckSlugResponse{
-		Available: available,
-		Slug:      slug,
-		AppURL:    h.assignedAppURL(slug),
-		SkillName: skillName,
-	})
+func (h *Handler) checkInitialAppReservation(c *gin.Context, slug, reservationID string) bool {
+	ctx := c.Request.Context()
+	app, err := h.storage.GetAppBySlug(ctx, slug)
+	if errors.Is(err, gorm.ErrRecordNotFound) && reservationID == "" {
+		return true
+	}
+	if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+		writeErrorEnvelope(c, http.StatusServiceUnavailable, "APP_RESERVATION_UNAVAILABLE", "暂时无法核对应用草稿")
+		return false
+	}
+	if app != nil && reservationID == "" && (app.CurrentVersion > 0 || app.ReservationID == "") {
+		return true
+	}
+	if app != nil && reservationID != "" && app.ReservationID == reservationID && app.CreatedBy == c.GetString(appOwnerKey) {
+		if app.Status != model.AppStatusDraft {
+			return true
+		}
+		if err := h.storage.RenewAppDraft(ctx, app); err == nil {
+			return true
+		} else if !errors.Is(err, gorm.ErrRecordNotFound) {
+			writeErrorEnvelope(c, http.StatusServiceUnavailable, "APP_RESERVATION_UNAVAILABLE", "暂时无法续期应用草稿")
+			return false
+		}
+	}
+	writeErrorEnvelope(c, http.StatusConflict, "APP_RESERVATION_CHANGED", "应用标识占用已失效或属于其他交付任务，请回到第一步重新占用")
+	return false
 }
 
 func (h *Handler) assignedAppURL(slug string) string {
@@ -335,6 +412,11 @@ func (h *Handler) PublishApp(c *gin.Context) {
 		return
 	}
 	if !h.checkAppOwner(c, slug, true) {
+		h.unlockDeploySlug(slug)
+		return
+	}
+	reservationID := c.PostForm("reservation_id")
+	if !h.checkInitialAppReservation(c, slug, reservationID) {
 		h.unlockDeploySlug(slug)
 		return
 	}
@@ -706,6 +788,11 @@ func (h *Handler) PublishApp(c *gin.Context) {
 	var previousAppExists bool
 	appID := uuid.New()
 	if previous, err := h.storage.GetAppBySlug(ctx, slug); err == nil {
+		if (reservationID != "" || previous.CurrentVersion == 0) && previous.ReservationID != reservationID {
+			h.unlockDeploySlug(slug)
+			writeErrorEnvelope(c, http.StatusConflict, "APP_RESERVATION_CHANGED", "应用草稿已变化，请回到第一步重新占用")
+			return
+		}
 		previousAppExists = true
 		appID = previous.ID
 		prevCatalogSkillID = previous.CatalogSkillID
@@ -796,6 +883,7 @@ func (h *Handler) PublishApp(c *gin.Context) {
 		RuntimeVersion:    runtimeVersion,
 		DockerfileContent: dockerfileContent,
 		Status:            model.AppStatusBuilding,
+		ReservationID:     reservationID,
 		AppConfigJSON:     appConfigStr,
 		ResourceIDsJSON:   resourceIDsStr,
 		StorageMountsJSON: storageMountsJSON,
@@ -1244,6 +1332,9 @@ func (h *Handler) ListApps(c *gin.Context) {
 	onlineResources := h.loadEffectiveOnlineResources(ctx)
 	result := make([]AppDetailResponse, 0, len(apps))
 	for _, app := range apps {
+		if !appVisibleTo(app, c.GetString(appOwnerKey)) {
+			continue
+		}
 		result = append(result, h.appView(c, app, onlineResources))
 	}
 	if c.GetString(appOwnerKey) == "" {
@@ -1258,7 +1349,7 @@ func (h *Handler) GetApp(c *gin.Context) {
 	ctx := c.Request.Context()
 	slug := strings.TrimSpace(strings.ToLower(c.Param("slug")))
 	app, err := h.storage.GetAppBySlug(ctx, slug)
-	if err != nil {
+	if err != nil || !appVisibleTo(*app, c.GetString(appOwnerKey)) {
 		c.JSON(http.StatusNotFound, gin.H{"error": "app not found"})
 		return
 	}
@@ -1298,6 +1389,10 @@ func (h *Handler) GetApp(c *gin.Context) {
 		c.Header("Cache-Control", "no-store")
 	}
 	c.JSON(http.StatusOK, view)
+}
+
+func appVisibleTo(app model.DeployedApp, owner string) bool {
+	return owner == "" || app.CurrentVersion > 0 || app.CreatedBy == owner
 }
 
 // GetAppLogs GET /api/v1/apps/:slug/logs 获取应用在服务端的容器实时运行日志与构建日志
@@ -1674,6 +1769,23 @@ func (h *Handler) AdminDeleteDeployApp(c *gin.Context) {
 		return
 	}
 	if !h.allowAppChange(c, slug) {
+		return
+	}
+	draftID := c.Query("draft_id")
+	if app, err := h.storage.GetAppBySlug(ctx, slug); err == nil && app.Status == model.AppStatusDraft {
+		if draftID != "" && draftID != app.ID.String() {
+			writeErrorEnvelope(c, http.StatusConflict, "APP_RESERVATION_CHANGED", "应用草稿已变化，请刷新后重试")
+			return
+		}
+		if err := h.storage.DeleteAppDraft(ctx, app); err != nil {
+			writeErrorEnvelope(c, http.StatusConflict, "APP_RESERVATION_CHANGED", "应用草稿已变化，请刷新后重试")
+			return
+		}
+		c.JSON(http.StatusOK, gin.H{"code": 0, "discarded_reservation_id": app.ReservationID})
+		return
+	}
+	if draftID != "" {
+		writeErrorEnvelope(c, http.StatusConflict, "APP_RESERVATION_CHANGED", "应用已不处于草稿状态，请刷新后重试")
 		return
 	}
 

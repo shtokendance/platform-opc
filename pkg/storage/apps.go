@@ -334,11 +334,83 @@ CMD ["/app/server"]`,
 // CheckSlugAvailable 校验 slug 是否可用（未被占用）
 func (s *Storage) CheckSlugAvailable(ctx context.Context, slug string) (bool, error) {
 	var count int64
-	err := s.DeployDB().WithContext(ctx).Model(&model.DeployedApp{}).Where("slug = ?", slug).Count(&count).Error
+	err := s.DeployDB().WithContext(ctx).Model(&model.DeployedApp{}).Where(
+		"slug = ? AND (status <> ? OR updated_at > ?)", slug, model.AppStatusDraft, time.Now().Add(-AppDraftRetention),
+	).Count(&count).Error
 	if err != nil {
 		return false, err
 	}
 	return count == 0, nil
+}
+
+const AppDraftRetention = 7 * 24 * time.Hour
+
+func (s *Storage) ReserveAppSlug(ctx context.Context, app *model.DeployedApp, now time.Time) (bool, error) {
+	app.CreatedAt, app.UpdatedAt = now, now
+	reserved := false
+	err := s.DeployDB().WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		insert := func() *gorm.DB {
+			return tx.Clauses(clause.OnConflict{Columns: []clause.Column{{Name: "slug"}}, DoNothing: true}).Create(app)
+		}
+		result := insert()
+		if result.Error != nil || result.RowsAffected == 1 {
+			reserved = result.RowsAffected == 1
+			return result.Error
+		}
+		var existing model.DeployedApp
+		err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("slug = ?", app.Slug).First(&existing).Error
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			result = insert()
+			reserved = result.RowsAffected == 1
+			return result.Error
+		}
+		if err != nil || existing.Status != model.AppStatusDraft {
+			return err
+		}
+		if existing.CreatedBy == app.CreatedBy && existing.ReservationID == app.ReservationID {
+			reserved = true
+			return tx.Model(&existing).Update("updated_at", now).Error
+		}
+		if existing.UpdatedAt.After(now.Add(-AppDraftRetention)) {
+			return nil
+		}
+		if err := deleteAppDraft(tx, &existing); err != nil {
+			return err
+		}
+		result = insert()
+		reserved = result.RowsAffected == 1
+		return result.Error
+	})
+	return reserved, err
+}
+
+func deleteAppDraft(tx *gorm.DB, app *model.DeployedApp) error {
+	result := tx.Where("id = ? AND status = ?", app.ID, model.AppStatusDraft).Delete(&model.DeployedApp{})
+	if result.Error != nil {
+		return result.Error
+	}
+	if result.RowsAffected != 1 {
+		return gorm.ErrRecordNotFound
+	}
+	return tx.Where("application_id = ? AND source_resource_id <> ''", app.ID.String()).Delete(&model.DeployResource{}).Error
+}
+
+func (s *Storage) DeleteAppDraft(ctx context.Context, app *model.DeployedApp) error {
+	return s.DeployDB().WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		return deleteAppDraft(tx, app)
+	})
+}
+
+func (s *Storage) RenewAppDraft(ctx context.Context, app *model.DeployedApp) error {
+	result := s.DeployDB().WithContext(ctx).Model(&model.DeployedApp{}).
+		Where("id = ? AND status = ?", app.ID, model.AppStatusDraft).Update("updated_at", time.Now())
+	if result.Error != nil {
+		return result.Error
+	}
+	if result.RowsAffected != 1 {
+		return gorm.ErrRecordNotFound
+	}
+	return nil
 }
 
 // CreateOrUpdateApp 创建或保存应用记录（支持同 slug 重新发布更新）
@@ -600,6 +672,9 @@ func (s *Storage) SavePublishedAppAndVersion(ctx context.Context, app *model.Dep
 		var existing model.DeployedApp
 		err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("slug = ?", app.Slug).First(&existing).Error
 		if errors.Is(err, gorm.ErrRecordNotFound) {
+			if app.ReservationID != "" {
+				return gorm.ErrRecordNotFound
+			}
 			if app.ID == uuid.Nil {
 				app.ID = uuid.New()
 			}
@@ -612,6 +687,10 @@ func (s *Storage) SavePublishedAppAndVersion(ctx context.Context, app *model.Dep
 			}
 		} else if err != nil {
 			return err
+		} else if (app.ReservationID != "" && app.ID != existing.ID) ||
+			(existing.CurrentVersion == 0 && existing.ReservationID != "" &&
+				(existing.ID != app.ID || existing.ReservationID != app.ReservationID || existing.CreatedBy != app.CreatedBy)) {
+			return fmt.Errorf("application reservation changed before publication")
 		} else if ver.DeliveryRevision != uuid.Nil && existing.CurrentVersion > 0 {
 			// Hold live release metadata until the staged delivery is accepted.
 			app.ID = existing.ID

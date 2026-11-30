@@ -7,6 +7,7 @@ import (
 )
 
 const (
+	AppStatusDraft        = "draft"
 	AppStatusBuilding     = "building"
 	AppStatusBuilt        = "built"
 	AppStatusActivating   = "activating"
@@ -108,6 +109,7 @@ type DeployedApp struct {
 	BuildLog          string    `gorm:"type:text;not null;default:''" json:"build_log"`                   // 构建与部署日志
 	ErrorMessage      string    `gorm:"type:text;not null;default:''" json:"error_message"`               // 失败原因
 	CreatedBy         string    `gorm:"type:varchar(128);not null;default:''" json:"created_by"`
+	ReservationID     string    `gorm:"type:varchar(36);not null;default:''" json:"-"`
 	CreatedAt         time.Time `json:"created_at"`
 	UpdatedAt         time.Time `json:"updated_at"`
 }

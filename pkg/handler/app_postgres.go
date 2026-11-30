@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"math/big"
 	"net"
 	"net/http"
 	"net/url"
@@ -67,7 +68,8 @@ func newApplicationPostgres(slug, owner, allocationKey string, appID uuid.UUID, 
 		return model.DeployResource{}, err
 	}
 	id := strings.ReplaceAll(appID.String(), "-", "")
-	name := "app_" + strings.ReplaceAll(slug[:min(len(slug), 25)], "-", "_") + "_" + id
+	suffix := new(big.Int).SetBytes(appID[:]).Text(62)
+	name := "app_" + strings.ReplaceAll(slug[:min(len(slug), 63-5-22)], "-", "_") + "_" + suffix
 	dsn.Path, dsn.RawPath = "/"+name, ""
 	query := dsn.Query()
 	query.Del("dbname")
@@ -146,8 +148,12 @@ func (h *Handler) PrepareApplicationPostgres(c *gin.Context) {
 		appID, owner = app.ID, app.CreatedBy
 	}
 	key := fmt.Sprintf("%x", sha256.Sum256([]byte(slug+"\x00"+owner)))
+	if app != nil && app.ReservationID != "" {
+		key = fmt.Sprintf("%x", sha256.Sum256([]byte(key+"\x00"+appID.String())))
+	}
 	for _, resource := range resources {
-		if resource.AllocationKey == key {
+		if resource.AllocationKey == key ||
+			(app != nil && resource.SourceResourceID != "" && resource.ApplicationID == appID.String()) {
 			if resource.SourceResourceID != source.ID || (app != nil && resource.ApplicationID != app.ID.String()) {
 				writeErrorEnvelope(c, http.StatusConflict, "APP_POSTGRES_CHANGED", "应用已有其他 PostgreSQL 分配，请核对当前数据库")
 				return

@@ -78,6 +78,13 @@ func (h *Handler) requireAppCreator(c *gin.Context) {
 	}
 }
 
+func (h *Handler) requireAppVisibility(c *gin.Context) {
+	app, err := h.storage.GetAppBySlug(c.Request.Context(), c.Param("slug"))
+	if err != nil || !appVisibleTo(*app, c.GetString(appOwnerKey)) {
+		c.AbortWithStatusJSON(http.StatusNotFound, gin.H{"error": "app not found"})
+	}
+}
+
 func (h *Handler) checkAppCreator(c *gin.Context, slug string) bool {
 	app, err := h.storage.GetAppBySlug(c.Request.Context(), slug)
 	if err != nil {
@@ -150,14 +157,14 @@ func (h *Handler) RegisterEnterpriseAppRoutes(apps *gin.RouterGroup) {
 	apps.GET("/:slug/requests/:request_id/probe", h.requireAppOwner, h.AppDeliveryCandidateLogs)
 	apps.POST("/:slug/requests/:request_id/rehearsal", h.requireAppOwner, h.RehearseAppDelivery)
 	apps.GET("/:slug/requests/:request_id/rehearsal", h.requireAppOwner, h.RehearseAppDelivery)
-	apps.GET("/:slug/logs", h.GetAppLogs)
-	apps.GET("/:slug/versions", h.ListAppVersions)
+	apps.GET("/:slug/logs", h.requireAppVisibility, h.GetAppLogs)
+	apps.GET("/:slug/versions", h.requireAppVisibility, h.ListAppVersions)
 	apps.GET("/:slug/deliveries", h.ListAppDeliveryRevisions)
 	apps.GET("/:slug/deliveries/:revision/artifacts/:filename", h.DownloadAppDeliveryRevision)
 	apps.GET("/:slug/versions/:version/artifacts/:filename", h.requireAppOwner, h.DownloadAppVersionArtifact)
 	apps.GET("/:slug/database-schema", h.requireAppOwner, h.GetAppDatabaseSchema)
-	apps.GET("/:slug/storage", h.GetAppStorageDetails)
-	apps.GET("/:slug/metrics", h.GetAppMetrics)
+	apps.GET("/:slug/storage", h.requireAppVisibility, h.GetAppStorageDetails)
+	apps.GET("/:slug/metrics", h.requireAppVisibility, h.GetAppMetrics)
 	apps.GET("/:slug/storage/backup", h.requireAppOwner, h.DownloadAppStorageBackup)
 	apps.POST("/:slug/storage/backups", h.requireAppOwner, h.CreateAppVolumeBackup)
 	apps.GET("/:slug/runtime-management", h.GetAppRuntimeManagement)
