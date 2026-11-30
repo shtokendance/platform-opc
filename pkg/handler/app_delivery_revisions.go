@@ -61,6 +61,9 @@ func (h *Handler) SaveAppDeliveryRevision(c *gin.Context) {
 	if !h.checkAppOwner(c, slug, true) {
 		return
 	}
+	if !h.checkInitialAppReservation(c, slug, c.PostForm("reservation_id")) {
+		return
+	}
 	plan, err := readDeliveryUpload(c, "delivery_plan", 2<<20)
 	if err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
