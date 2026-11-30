@@ -834,6 +834,10 @@ func (h *Handler) PublishApp(c *gin.Context) {
 		}
 		if err := h.ensureApplicationPostgres(ctx, resource); err != nil {
 			h.unlockDeploySlug(slug)
+			if errors.Is(err, errApplicationPostgresNameTaken) {
+				writeErrorEnvelope(c, http.StatusConflict, "APP_POSTGRES_NAME_TAKEN", err.Error())
+				return
+			}
 			writeErrorEnvelope(c, http.StatusServiceUnavailable, "APP_POSTGRES_UNAVAILABLE", err.Error())
 			return
 		}
@@ -1093,6 +1097,13 @@ func (h *Handler) runDeploymentAsync(attempt *model.AppDeploymentVersion, port i
 
 	log.Printf("[DeployJob][%s][%s] Starting background deployment (storage_mounts=%d)...", slug, attempt.ID, len(storageMounts))
 
+	if err := h.ensureManualApplicationPostgres(ctx, slug, appConfigs, resourceIDs); err != nil {
+		_ = h.storage.FailAppDeployment(ctx, attempt.ID, artifactReceipt+err.Error(), err.Error())
+		if app, lookupErr := h.storage.GetAppBySlug(ctx, slug); lookupErr == nil && app.CurrentVersion == 0 {
+			_ = h.storage.UpdateAppStatus(ctx, slug, model.AppStatusFailed, artifactReceipt+err.Error(), err.Error(), "", false)
+		}
+		return
+	}
 	effectiveResources := h.loadEffectiveOnlineResources(ctx)
 	mergedEnvList, err := h.applicationEnvironment(ctx, slug, effectiveResources, resourceIDs, appConfigs, attempt.DeliveryPlanSHA256 != "")
 	if err != nil {
