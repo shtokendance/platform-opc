@@ -72,17 +72,18 @@ type AppStorageMount struct {
 
 // ResourceSummary 用于给前端展示线上可用的内网资源（敏感连接串脱敏，仅返回包含的环境变量 key）
 type ResourceSummary struct {
-	ID                    string            `json:"id"`
-	Name                  string            `json:"name"`
-	Type                  string            `json:"type"` // mysql, postgres, sqlserver, redis, mq, oss 等
-	IsDefault             bool              `json:"is_default"`
-	Host                  string            `json:"host,omitempty"`
-	Port                  int               `json:"port,omitempty"`
-	DatabaseName          string            `json:"database_name,omitempty"`
-	Description           string            `json:"description"`
-	EnvKeys               []string          `json:"env_keys"`
-	EnvPreview            map[string]string `json:"env_preview"`
-	SupportsAutoMigration bool              `json:"supports_auto_migration"`
+	ID                      string            `json:"id"`
+	Name                    string            `json:"name"`
+	Type                    string            `json:"type"` // mysql, postgres, sqlserver, redis, mq, oss 等
+	IsDefault               bool              `json:"is_default"`
+	Host                    string            `json:"host,omitempty"`
+	Port                    int               `json:"port,omitempty"`
+	DatabaseName            string            `json:"database_name,omitempty"`
+	Description             string            `json:"description"`
+	EnvKeys                 []string          `json:"env_keys"`
+	EnvPreview              map[string]string `json:"env_preview"`
+	SupportsAutoMigration   bool              `json:"supports_auto_migration"`
+	ProvisionPerApplication bool              `json:"provision_per_application,omitempty"`
 }
 
 // DeployedApp 对应 deployed_apps 数据库表，记录应用状态、配置、Dockerfile 与技能同步情况
@@ -200,45 +201,51 @@ func (AppDeploymentVersion) TableName() string {
 var BlockingAppRuntimeStates = []string{"pending", "restarting", "checking", "restoring", "unknown", "recovery_unknown"}
 
 type AppRuntimeOperation struct {
-	ID             uuid.UUID  `gorm:"type:uuid;primaryKey" json:"id"`
-	AppID          uuid.UUID  `gorm:"type:uuid;index;not null" json:"-"`
-	Slug           string     `gorm:"index;not null" json:"-"`
-	ReleaseID      uuid.UUID  `gorm:"type:uuid;index;not null" json:"-"`
-	Version        int        `json:"version"`
-	Kind           string     `json:"kind"`
-	State          string     `gorm:"index" json:"state"`
-	Message        string     `json:"message"`
-	ConfigNumber   int        `json:"config_number,omitempty"`
-	ConfigRevision string     `json:"config_revision,omitempty"`
-	BaseRevision   string     `json:"-"`
-	SnapshotSHA    string     `json:"-"`
-	ConfigJSON     string     `gorm:"type:text" json:"-"`
-	ChangedKeys    string     `json:"changed_keys,omitempty"`
-	RestorationID  uuid.UUID  `gorm:"type:uuid" json:"-"`
-	Submitted      bool       `json:"-"`
-	LeaseUntil     *time.Time `json:"-"`
-	CreatedBy      string     `json:"created_by"`
-	CreatedAt      time.Time  `json:"created_at"`
-	UpdatedAt      time.Time  `json:"updated_at"`
+	ID              uuid.UUID  `gorm:"type:uuid;primaryKey" json:"id"`
+	AppID           uuid.UUID  `gorm:"type:uuid;index;not null" json:"-"`
+	Slug            string     `gorm:"index;not null" json:"-"`
+	ReleaseID       uuid.UUID  `gorm:"type:uuid;index;not null" json:"-"`
+	Version         int        `json:"version"`
+	Kind            string     `json:"kind"`
+	State           string     `gorm:"index" json:"state"`
+	Message         string     `json:"message"`
+	ConfigNumber    int        `json:"config_number,omitempty"`
+	ConfigRevision  string     `json:"config_revision,omitempty"`
+	BaseRevision    string     `json:"-"`
+	SnapshotSHA     string     `json:"-"`
+	ConfigJSON      string     `gorm:"type:text" json:"-"`
+	ResourceIDsJSON string     `gorm:"type:text" json:"-"`
+	ContainerPort   int        `json:"-"`
+	ChangedKeys     string     `json:"changed_keys,omitempty"`
+	RestorationID   uuid.UUID  `gorm:"type:uuid" json:"-"`
+	Submitted       bool       `json:"-"`
+	LeaseUntil      *time.Time `json:"-"`
+	CreatedBy       string     `json:"created_by"`
+	CreatedAt       time.Time  `json:"created_at"`
+	UpdatedAt       time.Time  `json:"updated_at"`
 }
 
 // DeployResource 对应 deploy-opc 库中的 deploy_resources 表，管理平台向应用提供的线上基础服务资源（PG/MySQL/SQLServer/Redis/MQ 等）
 type DeployResource struct {
-	ID           string            `gorm:"type:varchar(96);primaryKey" json:"id"`
-	Name         string            `gorm:"type:varchar(128);not null" json:"name"`
-	Type         string            `gorm:"type:varchar(64);index;not null" json:"type"` // postgres | mysql | sqlserver | redis | mq | oss | other
-	IsDefault    bool              `gorm:"type:boolean;not null;default:false" json:"is_default"`
-	Host         string            `gorm:"type:varchar(255);not null;default:''" json:"host"`
-	Port         int               `gorm:"type:integer;not null;default:0" json:"port"`
-	Username     string            `gorm:"type:varchar(128);not null;default:''" json:"username"`
-	Password     string            `gorm:"type:varchar(255);not null;default:''" json:"password"`
-	DatabaseName string            `gorm:"type:varchar(128);not null;default:''" json:"database_name"`
-	EnvVarsJSON  string            `gorm:"type:text;not null;default:'{}'" json:"-"`
-	EnvVars      map[string]string `gorm:"-" json:"env_vars"`
-	Description  string            `gorm:"type:text;not null;default:''" json:"description"`
-	Enabled      bool              `gorm:"type:boolean;not null;default:true" json:"enabled"`
-	CreatedAt    time.Time         `json:"created_at"`
-	UpdatedAt    time.Time         `json:"updated_at"`
+	ID               string            `gorm:"type:varchar(96);primaryKey" json:"id"`
+	Name             string            `gorm:"type:varchar(128);not null" json:"name"`
+	Type             string            `gorm:"type:varchar(64);index;not null" json:"type"` // postgres | mysql | sqlserver | redis | mq | oss | other
+	IsDefault        bool              `gorm:"type:boolean;not null;default:false" json:"is_default"`
+	Host             string            `gorm:"type:varchar(255);not null;default:''" json:"host"`
+	Port             int               `gorm:"type:integer;not null;default:0" json:"port"`
+	Username         string            `gorm:"type:varchar(128);not null;default:''" json:"username"`
+	Password         string            `gorm:"type:varchar(255);not null;default:''" json:"password"`
+	DatabaseName     string            `gorm:"type:varchar(128);not null;default:''" json:"database_name"`
+	AllocationKey    string            `gorm:"size:64;uniqueIndex:idx_deploy_resource_allocation,where:allocation_key <> '';not null;default:''" json:"-"`
+	ApplicationID    string            `gorm:"size:36;index;not null;default:''" json:"-"`
+	ApplicationOwner string            `gorm:"size:68;not null;default:''" json:"-"`
+	SourceResourceID string            `gorm:"size:96;not null;default:''" json:"-"`
+	EnvVarsJSON      string            `gorm:"type:text;not null;default:'{}'" json:"-"`
+	EnvVars          map[string]string `gorm:"-" json:"env_vars"`
+	Description      string            `gorm:"type:text;not null;default:''" json:"description"`
+	Enabled          bool              `gorm:"type:boolean;not null;default:true" json:"enabled"`
+	CreatedAt        time.Time         `json:"created_at"`
+	UpdatedAt        time.Time         `json:"updated_at"`
 }
 
 func (DeployResource) TableName() string {

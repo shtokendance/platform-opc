@@ -1,0 +1,221 @@
+package handler
+
+import (
+	"context"
+	"crypto/sha256"
+	"errors"
+	"fmt"
+	"net"
+	"net/http"
+	"net/url"
+	"slices"
+	"strconv"
+	"strings"
+
+	"github.com/gin-gonic/gin"
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+	"gorm.io/gorm"
+
+	"weknora-tokendance/pkg/model"
+)
+
+func applicationPostgresTemplate(resource model.DeployResource) bool {
+	return resource.IsDefault && resource.SourceResourceID == "" &&
+		(resource.Type == "postgres" || resource.Type == "postgresql") && !strings.HasPrefix(resource.ID, "db-") && !strings.HasPrefix(resource.ID, "appdb-")
+}
+
+func (h *Handler) keepsExistingSharedPostgres(ctx context.Context, slug, resourceID string) bool {
+	app, err := h.storage.GetAppBySlug(ctx, slug)
+	return err == nil && app.CurrentVersion > 0 && h.appUsesResource(ctx, slug, resourceID)
+}
+
+func postgresResourceURL(resource model.DeployResource) (*url.URL, error) {
+	first := func(fallback string, keys ...string) string {
+		for _, key := range keys {
+			if value := resource.EnvVars[key]; value != "" {
+				return value
+			}
+		}
+		return fallback
+	}
+	if raw := first("", "DATABASE_URL", "POSTGRES_URL", "DB_URL"); raw != "" {
+		dsn, err := url.Parse(raw)
+		if err != nil || (dsn.Scheme != "postgres" && dsn.Scheme != "postgresql") || dsn.Hostname() == "" || dsn.User == nil {
+			return nil, errors.New("平台 PostgreSQL 连接串无效")
+		}
+		return dsn, nil
+	}
+	host := first(resource.Host, "PGHOST", "DB_HOST", "POSTGRES_HOST")
+	user := first(resource.Username, "PGUSER", "DB_USER", "POSTGRES_USER")
+	if host == "" || user == "" {
+		return nil, errors.New("平台 PostgreSQL 缺少主机或账号")
+	}
+	port := resource.Port
+	if port == 0 {
+		port = 5432
+	}
+	return &url.URL{Scheme: "postgresql", Host: net.JoinHostPort(host, first(strconv.Itoa(port), "PGPORT", "DB_PORT")),
+		User:     url.UserPassword(user, first(resource.Password, "PGPASSWORD", "DB_PASSWORD", "POSTGRES_PASSWORD")),
+		Path:     "/" + first(resource.DatabaseName, "PGDATABASE", "DB_NAME", "POSTGRES_DB"),
+		RawQuery: url.Values{"sslmode": {first("prefer", "PGSSLMODE", "DB_SSLMODE")}}.Encode()}, nil
+}
+
+func newApplicationPostgres(slug, owner, allocationKey string, appID uuid.UUID, source model.DeployResource) (model.DeployResource, error) {
+	dsn, err := postgresResourceURL(source)
+	if err != nil {
+		return model.DeployResource{}, err
+	}
+	id := strings.ReplaceAll(appID.String(), "-", "")
+	name := "app_" + strings.ReplaceAll(slug[:min(len(slug), 25)], "-", "_") + "_" + id
+	dsn.Path, dsn.RawPath = "/"+name, ""
+	query := dsn.Query()
+	query.Del("dbname")
+	query.Del("database")
+	dsn.RawQuery = query.Encode()
+	password, _ := dsn.User.Password()
+	port := dsn.Port()
+	if port == "" {
+		port = "5432"
+	}
+	portNumber, err := strconv.Atoi(port)
+	if err != nil || portNumber < 1 || portNumber > 65535 {
+		return model.DeployResource{}, errors.New("平台 PostgreSQL 端口无效")
+	}
+	connection := dsn.String()
+	jdbc := "jdbc:postgresql://" + net.JoinHostPort(dsn.Hostname(), port) + "/" + name
+	if sslMode := dsn.Query().Get("sslmode"); sslMode != "" {
+		jdbc += "?sslmode=" + url.QueryEscape(sslMode)
+	}
+	env := map[string]string{
+		"PGHOST": dsn.Hostname(), "DB_HOST": dsn.Hostname(), "POSTGRES_HOST": dsn.Hostname(),
+		"PGPORT": port, "DB_PORT": port, "POSTGRES_PORT": port,
+		"PGUSER": dsn.User.Username(), "DB_USER": dsn.User.Username(), "POSTGRES_USER": dsn.User.Username(),
+		"PGPASSWORD": password, "DB_PASSWORD": password, "POSTGRES_PASSWORD": password,
+		"PGDATABASE": name, "DB_NAME": name, "DB_DATABASE": name, "POSTGRES_DB": name,
+		"DATABASE_URL": connection, "POSTGRES_URL": connection, "DB_URL": connection, "DB_DSN": connection,
+		"JDBC_DATABASE_URL": jdbc,
+	}
+	for _, key := range []string{"PGSSLMODE", "DB_SSLMODE"} {
+		if value := dsn.Query().Get("sslmode"); value != "" {
+			env[key] = value
+		}
+	}
+	return model.DeployResource{ID: "appdb-" + slug + "--" + id, Name: slug + " 专属 PostgreSQL", Type: "postgres",
+		Host: dsn.Hostname(), Port: portNumber, Username: dsn.User.Username(), Password: password, DatabaseName: name,
+		EnvVars: env, Enabled: true, AllocationKey: allocationKey, ApplicationID: appID.String(),
+		ApplicationOwner: owner, SourceResourceID: source.ID}, nil
+}
+
+func (h *Handler) PrepareApplicationPostgres(c *gin.Context) {
+	ctx := c.Request.Context()
+	slug, owner := c.Param("slug"), c.GetString(appOwnerKey)
+	var req struct {
+		ResourceID string `json:"resource_id"`
+	}
+	if owner == "" || !slugRegex.MatchString(slug) || c.ShouldBindJSON(&req) != nil {
+		writeErrorEnvelope(c, http.StatusBadRequest, "APP_POSTGRES_INVALID", "应用或 PostgreSQL 资源无效")
+		return
+	}
+	if !h.tryLockDeploySlug(slug) {
+		writeErrorEnvelope(c, http.StatusConflict, "APP_BUSY", "应用正在执行部署或管理操作")
+		return
+	}
+	defer h.unlockDeploySlug(slug)
+	if !h.checkAppOwner(c, slug, true) {
+		return
+	}
+	resources := h.loadEffectiveDeployResources(ctx)
+	index := slices.IndexFunc(resources, func(item model.DeployResource) bool { return item.ID == req.ResourceID })
+	if index < 0 || !applicationPostgresTemplate(resources[index]) || !h.isEnterpriseResourceAllowed(slug, req.ResourceID) {
+		writeErrorEnvelope(c, http.StatusForbidden, "APP_POSTGRES_FORBIDDEN", "请选择当前应用可使用的默认 PostgreSQL 资源")
+		return
+	}
+	source := resources[index]
+	app, err := h.storage.GetAppBySlug(ctx, slug)
+	if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+		writeErrorEnvelope(c, http.StatusServiceUnavailable, "APP_POSTGRES_UNAVAILABLE", "无法读取应用状态")
+		return
+	}
+	appID := uuid.New()
+	if app != nil {
+		if app.CurrentVersion > 0 && h.appUsesResource(ctx, slug, source.ID) {
+			c.JSON(http.StatusOK, postgresResourceSummary(source))
+			return
+		}
+		appID, owner = app.ID, app.CreatedBy
+	}
+	key := fmt.Sprintf("%x", sha256.Sum256([]byte(slug+"\x00"+owner)))
+	for _, resource := range resources {
+		if resource.AllocationKey == key {
+			if resource.SourceResourceID != source.ID || (app != nil && resource.ApplicationID != app.ID.String()) {
+				writeErrorEnvelope(c, http.StatusConflict, "APP_POSTGRES_CHANGED", "应用已有其他 PostgreSQL 分配，请核对当前数据库")
+				return
+			}
+			c.JSON(http.StatusOK, postgresResourceSummary(resource))
+			return
+		}
+	}
+	resource, err := newApplicationPostgres(slug, owner, key, appID, source)
+	if err != nil || h.storage.UpsertDeployResource(ctx, &resource) != nil {
+		writeErrorEnvelope(c, http.StatusServiceUnavailable, "APP_POSTGRES_UNAVAILABLE", "无法登记应用专属 PostgreSQL 资源")
+		return
+	}
+	c.JSON(http.StatusOK, postgresResourceSummary(resource))
+}
+
+func postgresResourceSummary(resource model.DeployResource) model.ResourceSummary {
+	keys := make([]string, 0, len(resource.EnvVars))
+	for key := range resource.EnvVars {
+		keys = append(keys, key)
+	}
+	slices.Sort(keys)
+	return model.ResourceSummary{ID: resource.ID, Name: resource.Name, Type: resource.Type, Host: resource.Host,
+		Port: resource.Port, DatabaseName: resource.DatabaseName, EnvKeys: keys, EnvPreview: resourcePreview(resource.EnvVars)}
+}
+
+func (h *Handler) canUseApplicationPostgres(ctx context.Context, slug, owner string, resource model.DeployResource) bool {
+	if resource.SourceResourceID == "" {
+		return true
+	}
+	app, err := h.storage.GetAppBySlug(ctx, slug)
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return owner != "" && owner == resource.ApplicationOwner
+	}
+	return err == nil && app.ID.String() == resource.ApplicationID && owner != "" && h.canManageApp(ctx, app, owner)
+}
+
+func (h *Handler) ensureApplicationPostgres(ctx context.Context, resource model.DeployResource) error {
+	source, err := h.storage.GetDeployResourceByID(ctx, resource.SourceResourceID)
+	if err != nil || !source.Enabled {
+		return errors.New("PostgreSQL 实例资源不可用")
+	}
+	dsn, err := postgresResourceURL(*source)
+	if err != nil {
+		return err
+	}
+	admin, err := pgx.ParseConfig(dsn.String())
+	target, targetErr := pgx.ParseConfig(resource.EnvVars["DATABASE_URL"])
+	if err != nil || targetErr != nil || target.Database != resource.DatabaseName ||
+		admin.Host != target.Host || admin.Port != target.Port || admin.User != target.User || admin.Password != target.Password {
+		return errors.New("PostgreSQL 实例连接配置已变化，请重新确认应用数据库资源")
+	}
+	conn, err := pgx.ConnectConfig(ctx, admin)
+	if err != nil {
+		return errors.New("无法连接平台 PostgreSQL 实例")
+	}
+	defer conn.Close(context.Background())
+	if _, err := conn.Exec(ctx, "SELECT pg_advisory_lock(hashtext($1))", resource.DatabaseName); err != nil {
+		return errors.New("无法锁定应用 PostgreSQL 分配")
+	}
+	var exists bool
+	if err := conn.QueryRow(ctx, "SELECT EXISTS (SELECT 1 FROM pg_database WHERE datname = $1)", resource.DatabaseName).Scan(&exists); err != nil {
+		return errors.New("无法检查应用专属数据库")
+	}
+	if !exists {
+		if _, err := conn.Exec(ctx, "CREATE DATABASE "+pgx.Identifier{resource.DatabaseName}.Sanitize()); err != nil {
+			return errors.New("无法创建应用专属数据库，请核对平台数据库账号的建库权限")
+		}
+	}
+	return nil
+}

@@ -142,6 +142,7 @@ func (h *Handler) RegisterEnterpriseAppRoutes(apps *gin.RouterGroup) {
 	})
 	apps.GET("/:slug", h.GetApp)
 	apps.POST("/:slug/config-values", h.PreviewAppConfigValues)
+	apps.POST("/:slug/postgres-resource", h.PrepareApplicationPostgres)
 	apps.GET("/:slug/requests/:request_id", h.requireAppOwner, h.GetAppPublishRequest)
 	apps.POST("/:slug/requests/:request_id/cancel", h.requireAppOwner, h.CancelAppPublishRequest)
 	apps.POST("/:slug/requests/:request_id/assessment", h.requireAppOwner, h.AssessAppDelivery)

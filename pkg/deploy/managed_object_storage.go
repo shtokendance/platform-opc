@@ -97,13 +97,18 @@ func EnsureApplicationBucket(ctx context.Context, cfg ApplicationBucketConfig, r
 		return nil, fmt.Errorf("application bucket credentials were rejected (%d)", resp.StatusCode)
 	}
 
+	return ApplicationBucketEnvironment(cfg, resourceID, appID), nil
+}
+
+func ApplicationBucketEnvironment(cfg ApplicationBucketConfig, resourceID, appID string) map[string]string {
+	bucket, access, secret := applicationBucketIdentity(cfg, resourceID, appID)
 	return map[string]string{
 		"S3_ENDPOINT": cfg.Endpoint, "AWS_ENDPOINT_URL_S3": cfg.Endpoint,
 		"S3_BUCKET": bucket, "S3_ACCESS_KEY": access, "AWS_ACCESS_KEY_ID": access,
 		"S3_SECRET_KEY": secret, "AWS_SECRET_ACCESS_KEY": secret,
 		"S3_REGION": "us-east-1", "AWS_REGION": "us-east-1", "AWS_DEFAULT_REGION": "us-east-1",
 		"S3_FORCE_PATH_STYLE": "true",
-	}, nil
+	}
 }
 
 // MinIO serializes single-element Action/Resource sets as strings and can reorder sets.

@@ -19,7 +19,7 @@ import (
 	"weknora-tokendance/pkg/model"
 )
 
-func TestEditRuntimeConfigOnlyChangesEditableDeclaredValues(t *testing.T) {
+func TestEditRuntimeConfigAllowsDeclaredResourceAndConnectionValues(t *testing.T) {
 	current := []model.AppConfigItem{
 		{Key: "FEATURE_FLAG", Value: "false", Required: true, Description: "业务开关"},
 		{Key: "PORT", Value: "8080"},
@@ -31,16 +31,22 @@ func TestEditRuntimeConfigOnlyChangesEditableDeclaredValues(t *testing.T) {
 	if err != nil || len(changes) != 1 || changes["FEATURE_FLAG"] != "true" || next[0].Description != current[0].Description || current[0].Value != "false" {
 		t.Fatalf("editable change was not preserved: %v", err)
 	}
-	for _, key := range []string{"PORT", "DB_HOST", "BOUND", "FIELD_KEY", "UNDECLARED"} {
-		if _, _, err := editRuntimeConfig(current, map[string]string{key: "new"}); err == nil {
-			t.Errorf("accepted protected configuration %s", key)
-		}
+	next, changes, err = editRuntimeConfig(current, map[string]string{"DB_HOST": "new-db", "BOUND": "new-value", "FIELD_KEY": "new-key"})
+	if err != nil || len(changes) != 3 || next[2].Value != "new-db" || next[3].ResourceID != "" || next[3].Value != "new-value" || !next[4].PreserveOnUpgrade {
+		t.Fatalf("declared protected configuration was not editable: %v", err)
+	}
+	if _, _, err := editRuntimeConfig(current, map[string]string{"UNDECLARED": "new"}); err == nil {
+		t.Error("accepted undeclared configuration")
 	}
 	if _, _, err := editRuntimeConfig(current, map[string]string{"FEATURE_FLAG": ""}); err == nil {
 		t.Error("accepted empty required value")
 	}
 	if _, changes, err := editRuntimeConfig(current, map[string]string{"FEATURE_FLAG": "false"}); err != nil || len(changes) != 0 {
 		t.Error("unchanged configuration was treated as an edit")
+	}
+	port, err := runtimeConfigPort(8080, appRuntimeCommand{ContainerPort: 9090, Changes: map[string]string{}}, current)
+	if err != nil || port != 9090 {
+		t.Fatalf("container port was not editable: %v", err)
 	}
 }
 

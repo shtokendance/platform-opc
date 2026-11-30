@@ -1,13 +1,13 @@
 package handler
 
 import (
-	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
 	"net/http"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -19,20 +19,23 @@ import (
 )
 
 type appRuntimeCommand struct {
-	Kind         string            `json:"kind"`
-	BaseVersion  int               `json:"base_version"`
-	BaseRevision string            `json:"base_config_revision"`
-	Changes      map[string]string `json:"changes"`
-	OperationID  uuid.UUID         `json:"operation_id"`
+	Kind          string            `json:"kind"`
+	BaseVersion   int               `json:"base_version"`
+	BaseRevision  string            `json:"base_config_revision"`
+	Changes       map[string]string `json:"changes"`
+	ContainerPort int               `json:"container_port"`
+	OperationID   uuid.UUID         `json:"operation_id"`
 }
 
 func editableRuntimeItem(item model.AppConfigItem) bool {
-	return appEnvName.MatchString(item.Key) && !strings.EqualFold(item.Key, "PORT") &&
-		item.ResourceID == "" && !item.PreserveOnUpgrade && !connectionIdentityKey.MatchString(item.Key)
+	return appEnvName.MatchString(item.Key)
 }
 
 func editRuntimeConfig(current []model.AppConfigItem, changes map[string]string) ([]model.AppConfigItem, map[string]string, error) {
 	next := slices.Clone(current)
+	explicit := slices.ContainsFunc(current, func(item model.AppConfigItem) bool {
+		return item.ResourceID != "" || item.ValueSource == "manual" || item.ValueSource == "original"
+	})
 	updates := make(map[string]string)
 	for key, value := range changes {
 		i := slices.IndexFunc(next, func(item model.AppConfigItem) bool { return item.Key == key })
@@ -42,14 +45,45 @@ func editRuntimeConfig(current []model.AppConfigItem, changes map[string]string)
 		if strings.ContainsRune(value, 0) || (next[i].Required && strings.TrimSpace(value) == "") {
 			return nil, nil, fmt.Errorf("请为配置 %s 填写有效值", key)
 		}
-		if next[i].Value != value {
+		if next[i].Value != value || next[i].ResourceID != "" {
 			next[i].Value = value
-			next[i].ValueSource = "manual"
+			next[i].ValueSource = "configured"
+			if explicit {
+				next[i].ValueSource = "manual"
+			}
 			next[i].HasValue = value != ""
+			next[i].ResourceID, next[i].ResourceKey, next[i].EffectiveValue = "", "", ""
+			next[i].SourceLabel = ""
 			updates[key] = value
 		}
 	}
 	return next, updates, nil
+}
+
+func runtimeConfigPort(prior int, input appRuntimeCommand, current []model.AppConfigItem) (int, error) {
+	port := input.ContainerPort
+	for key, value := range input.Changes {
+		if !strings.EqualFold(key, "PORT") {
+			continue
+		}
+		parsed, err := strconv.Atoi(value)
+		if err != nil || parsed < 1 || parsed > 65535 || (port != 0 && parsed != port) {
+			return 0, fmt.Errorf("PORT 必须与容器监听端口一致，且在 1 到 65535 之间")
+		}
+		port = parsed
+	}
+	if port == 0 {
+		return prior, nil
+	}
+	if port < 1 || port > 65535 {
+		return 0, fmt.Errorf("容器监听端口必须在 1 到 65535 之间")
+	}
+	for _, item := range current {
+		if strings.EqualFold(item.Key, "PORT") && port != prior {
+			input.Changes[item.Key] = strconv.Itoa(port)
+		}
+	}
+	return port, nil
 }
 
 func runtimeConfigItems(raw string) ([]model.AppConfigItem, error) {
@@ -67,8 +101,8 @@ func (h *Handler) runtimeManagementApp(c *gin.Context) (*model.DeployedApp, *mod
 		writeErrorEnvelope(c, http.StatusNotFound, "APP_NOT_FOUND", "应用不存在")
 		return nil, nil, false
 	}
-	if app.CreatedBy == "" || !h.canManageApp(c.Request.Context(), app, c.GetString(appOwnerKey)) {
-		writeErrorEnvelope(c, http.StatusForbidden, "APP_FORBIDDEN", "只有应用创建人可以操作")
+	if owner := c.GetString(appOwnerKey); owner == "" || app.CreatedBy == "" || !h.canManageApp(c.Request.Context(), app, owner) {
+		writeErrorEnvelope(c, http.StatusForbidden, "APP_FORBIDDEN", "只有应用创建者和管理员可以操作")
 		return nil, nil, false
 	}
 	version, err := h.storage.GetActiveAppVersion(c.Request.Context(), app.Slug)
@@ -79,33 +113,35 @@ func (h *Handler) runtimeManagementApp(c *gin.Context) (*model.DeployedApp, *mod
 	return app, version, true
 }
 
-func (h *Handler) runtimeEditableKeys(ctx context.Context, version *model.AppDeploymentVersion, items []model.AppConfigItem) ([]string, error) {
-	var mounts []model.AppStorageMount
-	var ids []string
-	if version.StorageMountsJSON != "" && json.Unmarshal([]byte(version.StorageMountsJSON), &mounts) != nil ||
-		version.ResourceIDsJSON != "" && json.Unmarshal([]byte(version.ResourceIDsJSON), &ids) != nil {
-		return nil, errors.New("无法读取当前存储和资源配置")
-	}
-	resources := h.loadEffectiveOnlineResources(ctx)
+func runtimeEditableKeys(items []model.AppConfigItem) []string {
 	editable := make([]string, 0, len(items))
 	for _, item := range items {
-		if !editableRuntimeItem(item) || slices.ContainsFunc(mounts, func(m model.AppStorageMount) bool {
-			return m.ContainerPath != "" && (item.Value == m.ContainerPath || strings.HasPrefix(item.Value, strings.TrimRight(m.ContainerPath, "/")+"/"))
-		}) {
-			continue
-		}
-		resourceKey := false
-		for _, resource := range resources {
-			if slices.Contains(ids, resource.ID) {
-				_, exists := resource.EnvVars[item.Key]
-				resourceKey = resourceKey || exists
-			}
-		}
-		if !resourceKey {
+		if editableRuntimeItem(item) {
 			editable = append(editable, item.Key)
 		}
 	}
-	return editable, nil
+	return editable
+}
+
+func runtimeResourceIDs(raw string, previous, next []model.AppConfigItem) (string, error) {
+	var ids []string
+	if raw != "" && json.Unmarshal([]byte(raw), &ids) != nil {
+		return "", fmt.Errorf("无法读取当前资源配置")
+	}
+	bound := func(items []model.AppConfigItem, id string) bool {
+		return slices.ContainsFunc(items, func(item model.AppConfigItem) bool { return item.ResourceID == id })
+	}
+	ids = slices.DeleteFunc(ids, func(id string) bool { return bound(previous, id) && !bound(next, id) })
+	for _, item := range next {
+		if item.ResourceID != "" && !slices.Contains(ids, item.ResourceID) {
+			ids = append(ids, item.ResourceID)
+		}
+	}
+	if ids == nil {
+		ids = []string{}
+	}
+	data, err := json.Marshal(ids)
+	return string(data), err
 }
 
 func (h *Handler) GetAppRuntimeManagement(c *gin.Context) {
@@ -127,13 +163,6 @@ func (h *Handler) GetAppRuntimeManagement(c *gin.Context) {
 		return
 	}
 	configs, err := runtimeConfigItems(version.AppConfigJSON)
-	var keys []string
-	if err == nil {
-		configs, err = h.openAppConfig(configs)
-	}
-	if err == nil {
-		keys, err = h.runtimeEditableKeys(ctx, version, configs)
-	}
 	if err != nil {
 		writeErrorEnvelope(c, http.StatusServiceUnavailable, "RUNTIME_CONFIG_UNAVAILABLE", "暂时无法读取运行配置")
 		return
@@ -151,7 +180,7 @@ func (h *Handler) GetAppRuntimeManagement(c *gin.Context) {
 	}
 	c.Header("Cache-Control", "no-store")
 	c.JSON(http.StatusOK, gin.H{"operation": operation, "revisions": history, "config_revision": version.ConfigRevision,
-		"config_number": number, "editable_keys": keys})
+		"config_number": number, "editable_keys": runtimeEditableKeys(configs)})
 }
 
 func (h *Handler) StartAppRuntimeManagement(c *gin.Context) {
@@ -246,11 +275,16 @@ func (h *Handler) StartAppRuntimeManagement(c *gin.Context) {
 		writeErrorEnvelope(c, http.StatusServiceUnavailable, "RUNTIME_CONFIG_UNAVAILABLE", "无法读取当前运行配置")
 		return
 	}
-	editable, err := h.runtimeEditableKeys(ctx, version, current)
+	if input.Changes == nil {
+		input.Changes = make(map[string]string)
+	}
+	port, err := runtimeConfigPort(version.ContainerPort, input, current)
 	if err != nil {
-		writeErrorEnvelope(c, http.StatusServiceUnavailable, "RUNTIME_CONFIG_UNAVAILABLE", err.Error())
+		writeErrorEnvelope(c, http.StatusBadRequest, "RUNTIME_CONFIG_INVALID", err.Error())
 		return
 	}
+	next, changes, err := editRuntimeConfig(current, input.Changes)
+	resourceIDs := version.ResourceIDsJSON
 	if input.Kind == "restore" {
 		var target model.AppRuntimeOperation
 		if err := rows.Session(&gorm.Session{}).Where("id = ? AND config_number > 0 AND state = ?", input.OperationID, "succeeded").First(&target).Error; err != nil {
@@ -265,21 +299,24 @@ func (h *Handler) StartAppRuntimeManagement(c *gin.Context) {
 			writeErrorEnvelope(c, http.StatusServiceUnavailable, "RUNTIME_CONFIG_UNAVAILABLE", "无法读取历史配置")
 			return
 		}
-		input.Changes = make(map[string]string)
-		for _, item := range configs {
-			if slices.Contains(editable, item.Key) {
-				input.Changes[item.Key] = item.Value
+		next = configs
+		if target.ContainerPort != 0 {
+			port = target.ContainerPort
+		}
+		if target.ResourceIDsJSON != "" {
+			resourceIDs = target.ResourceIDsJSON
+		}
+		changes = make(map[string]string)
+		for i, item := range next {
+			if i >= len(current) || current[i] != item {
+				changes[item.Key] = item.Value
 			}
 		}
+		err = nil
+	} else if err == nil {
+		resourceIDs, err = runtimeResourceIDs(resourceIDs, current, next)
 	}
-	for key := range input.Changes {
-		if !slices.Contains(editable, key) {
-			writeErrorEnvelope(c, http.StatusBadRequest, "RUNTIME_CONFIG_PROTECTED", fmt.Sprintf("配置 %s 需要通过更新向导修改", key))
-			return
-		}
-	}
-	next, changes, err := editRuntimeConfig(current, input.Changes)
-	if err != nil || len(changes) == 0 {
+	if err != nil || (len(changes) == 0 && port == version.ContainerPort) {
 		message := "运行配置没有变化"
 		if err != nil {
 			message = err.Error()
@@ -294,11 +331,18 @@ func (h *Handler) StartAppRuntimeManagement(c *gin.Context) {
 	}
 	data, _ := json.Marshal(next)
 	operation.ConfigJSON = string(data)
+	operation.ResourceIDsJSON = resourceIDs
+	operation.ContainerPort = port
+	if port != version.ContainerPort {
+		changes["PORT"] = strconv.Itoa(port)
+	}
 	operation.ChangedKeys = strings.Join(slices.Sorted(maps.Keys(changes)), ", ")
 	operation.ConfigRevision = operation.ID.String()
 	if version.DeploymentSnapshotSHA != "" {
 		snapshot := *version
 		snapshot.ConfigRevision, snapshot.AppConfigJSON, snapshot.CreatedBy = operation.ConfigRevision, operation.ConfigJSON, operation.CreatedBy
+		snapshot.ResourceIDsJSON = resourceIDs
+		snapshot.ContainerPort = port
 		prefix := fmt.Sprintf("apps/%s/v%d", slug, version.Version)
 		if err := h.archiveConfirmedConfig(ctx, h.resolveArtifactStore(ctx), &snapshot, prefix, h.loadEffectiveOnlineResources(ctx)); err != nil {
 			writeErrorEnvelope(c, http.StatusServiceUnavailable, "RUNTIME_CONFIG_UNAVAILABLE", "无法归档运行配置")
@@ -320,7 +364,7 @@ func (h *Handler) StartAppRuntimeManagement(c *gin.Context) {
 			number++
 			baseline := model.AppRuntimeOperation{ID: uuid.New(), AppID: app.ID, Slug: slug, ReleaseID: version.ID,
 				Version: version.Version, Kind: "baseline", State: "succeeded", ConfigNumber: number, ConfigRevision: version.ConfigRevision,
-				ConfigJSON: version.AppConfigJSON, CreatedBy: version.CreatedBy}
+				ConfigJSON: version.AppConfigJSON, ResourceIDsJSON: version.ResourceIDsJSON, ContainerPort: version.ContainerPort, CreatedBy: version.CreatedBy}
 			if err := tx.Create(&baseline).Error; err != nil {
 				return err
 			}
