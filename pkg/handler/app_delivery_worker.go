@@ -316,11 +316,19 @@ func (h *Handler) executeDeliveryCutover(ctx context.Context, attempt *model.App
 		return
 	}
 	if attempt.DeliveryStep == deliveryRestorePrevious {
+		blockRollback := func(reason string) {
+			message := strings.TrimSpace(attempt.ErrorMessage + "\n自动回滚未执行停写：" + reason)
+			_ = write(map[string]any{"status": model.AppStatusFailed, "delivery_step": model.DeliveryRecoveryRequiredStep,
+				"error_message": message, "build_log": strings.TrimSpace(attempt.BuildLog + "\n[Rollback] " + reason)})
+		}
 		if previous == nil || previous.DeployedImageName == "" {
-			if err := client.SetApplicationWriteHold(ctx, slug, true); err != nil {
-				return
+			blockRollback("没有可用的历史镜像记录")
+			return
+		}
+		if err := client.CheckRollbackImage(ctx, slug, previous.DeployedImageName); err != nil {
+			if ctx.Err() == nil {
+				blockRollback(redactAppRuntimeLogs(err.Error(), nil))
 			}
-			_ = write(map[string]any{"status": model.AppStatusFailed, "delivery_step": model.DeliveryRecoveryRequiredStep})
 			return
 		}
 		if err := h.restoreDeliveryVersion(ctx, *previous); err != nil {
