@@ -23,6 +23,74 @@ import (
 	"weknora-tokendance/pkg/model"
 )
 
+func TestAutomaticRollbackChecksImageBeforeWriteHold(t *testing.T) {
+	const slug = "demo-app"
+	const image = "img-captain-demo-app:1"
+	for _, tc := range []struct {
+		name   string
+		image  string
+		status int
+		want   []string
+	}{
+		{"missing", image, 1111, []string{"check"}},
+		{"Deploy does not support the check", image, 404, []string{"check"}},
+		{"available", image, 100, []string{"check", "hold"}},
+		{"no recorded image", "", 0, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h, _ := setupTestAppHandler(t)
+			app := model.DeployedApp{ID: uuid.New(), Slug: slug, Name: "Demo", CurrentVersion: 1, Status: model.AppStatusRunning}
+			previous := model.AppDeploymentVersion{ID: uuid.New(), AppSlug: slug, Version: 1, IsActive: true, Status: model.AppStatusRunning,
+				DeployedImageName: tc.image, AppConfigJSON: "[]", ResourceIDsJSON: "[]", StorageMountsJSON: "[]"}
+			if err := h.storage.SavePublishedAppAndVersion(t.Context(), &app, &previous); err != nil {
+				t.Fatal(err)
+			}
+			calls := make(chan string, 4)
+			cap := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/api/v2/login":
+					fmt.Fprint(w, `{"status":100,"data":{"token":"fixture"}}`)
+				case "/api/v2/user/system/application-storage/":
+					fmt.Fprint(w, `{"status":100,"data":{"volumeRoots":[]}}`)
+				case "/api/v2/user/apps/runtime/" + slug + "/rollback-image":
+					calls <- "check"
+					if r.Method != http.MethodGet || r.URL.Query().Get("image") != image || r.Header.Get("x-captain-auth") != "fixture" {
+						t.Errorf("wrong image preflight: %s %s", r.Method, r.URL)
+					}
+					if tc.status == 404 {
+						http.NotFound(w, r)
+						return
+					}
+					fmt.Fprintf(w, `{"status":%d,"description":"fixture image status"}`, tc.status)
+				case "/api/v2/user/apps/runtime/" + slug + "/write-hold":
+					calls <- "hold"
+					w.WriteHeader(http.StatusServiceUnavailable)
+					fmt.Fprint(w, `{"status":1000}`)
+				default:
+					t.Errorf("unexpected Deploy path: %s", r.URL.Path)
+					http.NotFound(w, r)
+				}
+			}))
+			defer cap.Close()
+			h.SetCapRoverClient(deploy.NewCapRoverClient(cap.URL, "fixture", "apps.example.test"))
+			attempt := model.AppDeploymentVersion{AppSlug: slug, DeliveryStep: deliveryRestorePrevious, ErrorMessage: "new image failed"}
+			var update map[string]any
+			h.executeDeliveryCutover(t.Context(), &attempt, func(values map[string]any) error { update = values; return nil })
+			close(calls)
+			var got []string
+			for call := range calls {
+				got = append(got, call)
+			}
+			if !slices.Equal(got, tc.want) {
+				t.Fatalf("Deploy calls: got %v, want %v", got, tc.want)
+			}
+			if tc.status != 100 && (update["delivery_step"] != model.DeliveryRecoveryRequiredStep || !strings.Contains(fmt.Sprint(update["error_message"]), "new image failed")) {
+				t.Fatalf("expected actionable recovery state with the original failure: %v", update)
+			}
+		})
+	}
+}
+
 func TestDeliveryLogsFollowTheRequestedCandidate(t *testing.T) {
 	h, _ := setupTestAppHandler(t)
 	h.cfg.SystemAESKey = strings.Repeat("k", 32)
