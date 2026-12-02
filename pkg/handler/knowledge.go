@@ -230,11 +230,16 @@ func issueBridgeToken(c *gin.Context, bridge *kbridge.Bridge, link *model.Identi
 // 其余 404 → 404（DATA-105：资源不可见与不存在对外统一 404 语义由调用方决定）。
 func denyUpstream(c *gin.Context, err error) {
 	var uerr *upstreamError
+	var network *knowledgeNetworkFailure
 	switch {
+	case errors.As(err, &network):
+		denyKnowledgeNetworkFailure(c, network)
 	case errors.Is(err, errUpstreamUnavailable):
 		writeErrorEnvelope(c, http.StatusBadGateway, errCodeUpstreamUnavailable, "knowledge upstream unavailable")
 	case errors.As(err, &uerr):
 		switch uerr.Code {
+		case errCodeUpstreamAuth:
+			writeKnowledgeUpstreamFailure(c, uerr.Status, uerr.Code, uerr.Message, nil)
 		case errCodeScopeMismatch, errCodeSpaceForbidden, errCodeSkillHashMismatch,
 			errCodeSkillVersionChanged, errCodeArchiveNotReady,
 			errCodeResourceNotAccessible:
@@ -368,7 +373,6 @@ func (h *KnowledgeHandler) SearchTask(c *gin.Context) {
 }
 
 func (h *KnowledgeHandler) searchWithLink(c *gin.Context, link *model.IdentityLink, req knowledgeSearchRequest) {
-	ctx := c.Request.Context()
 	defaultLimit := 10
 	if req.MatchCount > 0 {
 		defaultLimit = req.MatchCount
@@ -378,6 +382,8 @@ func (h *KnowledgeHandler) searchWithLink(c *gin.Context, link *model.IdentityLi
 		h.searchAllSpaces(c, link, req, defaultLimit)
 		return
 	}
+	ctx, cancel := knowledgeRetryContext(c.Request.Context())
+	defer cancel()
 
 	tenant := req.TenantID
 	if tenant == "" {
@@ -573,7 +579,8 @@ func (h *KnowledgeHandler) tenantDisplayName(ctx context.Context, tenantID strin
 }
 
 func (h *KnowledgeHandler) searchAllSpaces(c *gin.Context, link *model.IdentityLink, req knowledgeSearchRequest, defaultLimit int) {
-	ctx := c.Request.Context()
+	ctx, cancel := knowledgeRetryContext(c.Request.Context())
+	defer cancel()
 	tenants, err := entitledTenants(ctx, h.storage, link)
 	if err != nil {
 		writeErrorEnvelope(c, http.StatusInternalServerError, errCodeInternal, "list entitlements failed")
@@ -613,6 +620,10 @@ func (h *KnowledgeHandler) searchAllSpaces(c *gin.Context, link *model.IdentityL
 			kbs, lerr = h.upstream.listKnowledgeBases(ctx, token, tenant)
 		}
 		if lerr != nil {
+			if terminalKnowledgeUpstreamFailure(lerr) {
+				denyUpstream(c, lerr)
+				return
+			}
 			var uerr *upstreamError
 			code := errCodeUpstreamUnavailable
 			if errors.As(lerr, &uerr) {
@@ -664,6 +675,10 @@ func (h *KnowledgeHandler) searchAllSpaces(c *gin.Context, link *model.IdentityL
 		target := deduped[key]
 		hits, serr := h.upstream.hybridSearch(ctx, target.token, target.accessTenant, target.kb.ID, upstreamBody)
 		if serr != nil {
+			if terminalKnowledgeUpstreamFailure(serr) {
+				denyUpstream(c, serr)
+				return
+			}
 			var uerr *upstreamError
 			code := errCodeUpstreamUnavailable
 			if errors.As(serr, &uerr) {
@@ -745,7 +760,8 @@ func (h *KnowledgeHandler) searchAllSpaces(c *gin.Context, link *model.IdentityL
 // 输出正文，scope 错配返回 403 SCOPE_MISMATCH 且不泄露正文/片段；目标不可见
 // 统一 404 RESOURCE_NOT_ACCESSIBLE；显式无权空间 403 SPACE_FORBIDDEN。
 func (h *KnowledgeHandler) GetKnowledge(c *gin.Context) {
-	ctx := c.Request.Context()
+	ctx, cancel := knowledgeRetryContext(c.Request.Context())
+	defer cancel()
 	sess, ok := resolveAccessSession(h.cfg, h.storage, c)
 	if !ok {
 		return
