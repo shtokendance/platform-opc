@@ -9,6 +9,8 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
+
 	"strings"
 	"testing"
 
@@ -94,9 +96,9 @@ func TestSwarmStorageInspectAndExportBackupFlow(t *testing.T) {
 	}
 	mountsJSON, _ := json.Marshal(mounts)
 	archiveBytes := buildTestTarGz(t, map[string]string{
-		"manifest.json":                `{"app_slug":"audit-app","mounts":[{"container_path":"/app/data","archive_path":"volumes/app/data/","file_count":1,"size_bytes":12},{"container_path":"/app/uploads","archive_path":"volumes/app/uploads/","file_count":2,"size_bytes":100}]}`,
-		"volumes/app/data/state.json":  `{"ok":true}`,
-		"volumes/app/uploads/a.txt":    `hello`,
+		"manifest.json":               `{"app_slug":"audit-app","mounts":[{"container_path":"/app/data","archive_path":"volumes/app/data/","file_count":1,"size_bytes":12},{"container_path":"/app/uploads","archive_path":"volumes/app/uploads/","file_count":2,"size_bytes":100}]}`,
+		"volumes/app/data/state.json": `{"ok":true}`,
+		"volumes/app/uploads/a.txt":   `hello`,
 	})
 
 	exportShouldFail := false
@@ -238,5 +240,34 @@ func TestSwarmStorageInspectAndExportBackupFlow(t *testing.T) {
 	r.ServeHTTP(wListAfter, httptest.NewRequest(http.MethodGet, "/api/v1/apps/backups", nil))
 	if !strings.Contains(wListAfter.Body.String(), `"backups":[]`) {
 		t.Fatalf("expected empty backups list after delete, got %s", wListAfter.Body.String())
+	}
+}
+
+func TestRemoteBackupRejectsPartialExport(t *testing.T) {
+	const node = "012345678901234567890abcd"
+	h, _ := setupTestAppHandler(t)
+	archive := buildTestTarGz(t, map[string]string{
+		"manifest.json": `{"mounts":[{"container_path":"/app/data","archive_path":"volumes/app/data/"}]}`,
+	})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v2/login" {
+			fmt.Fprint(w, `{"status":100,"data":{"token":"fixture"}}`)
+			return
+		}
+		w.Header().Set("Content-Type", "application/gzip")
+		_, _ = w.Write(archive)
+	}))
+	defer server.Close()
+	h.SetCapRoverClient(deploy.NewCapRoverClient(server.URL, "fixture", "apps.example.test"))
+	mounts := []model.AppStorageMount{
+		{ContainerPath: "/app/data", HostPath: "/data-vdc/app/data", StorageNodeID: node},
+		{ContainerPath: "/app/volume", VolumeName: "opc-vol-fixture-data", StorageNodeID: node},
+	}
+	file, _, _, _, _, err := h.exportAppMountsToTempFile(t.Context(), &model.DeployedApp{Slug: "fixture"}, mounts)
+	if file != "" {
+		_ = os.Remove(file)
+	}
+	if err == nil || !strings.Contains(err.Error(), "/app/volume") {
+		t.Fatalf("expected an error identifying the unexported mount, got %v", err)
 	}
 }

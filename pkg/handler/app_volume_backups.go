@@ -190,11 +190,16 @@ func (h *Handler) exportAppMountsToTempFile(ctx context.Context, app *model.Depl
 		nodeID := ""
 		exportMounts := make([]deploy.ApplicationVolumeExportMount, 0, len(mounts))
 		for _, m := range mounts {
-			if m.HostPath == "" {
-				continue
+			if m.HostPath == "" || m.StorageNodeID == "" {
+				cleanupTmp()
+				return "", 0, "", nil, 0, fmt.Errorf("挂载点 %s 无法通过当前 Deploy 节点导出", m.ContainerPath)
 			}
 			if nodeID == "" {
 				nodeID = m.StorageNodeID
+			}
+			if m.StorageNodeID != nodeID {
+				cleanupTmp()
+				return "", 0, "", nil, 0, fmt.Errorf("挂载点 %s 与其他存储不在同一个 Deploy 节点，无法完整导出", m.ContainerPath)
 			}
 			exportMounts = append(exportMounts, deploy.ApplicationVolumeExportMount{
 				ContainerPath: m.ContainerPath,

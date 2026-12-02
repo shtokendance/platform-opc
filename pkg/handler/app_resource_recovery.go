@@ -88,7 +88,7 @@ func (h *Handler) previousManualPostgres(ctx context.Context, app model.Deployed
 	return h.manualApplicationPostgresSource(ctx, app.Slug, configs, ids)
 }
 
-func (h *Handler) recordAppResourceRecovery(ctx context.Context, app model.DeployedApp, requestedBy, databaseAction, volumeAction string) ([]model.AppResourceRecovery, error) {
+func (h *Handler) recordAppResourceRecovery(ctx context.Context, app model.DeployedApp, requestedBy, databaseAction string) ([]model.AppResourceRecovery, error) {
 	if requestedBy == "" {
 		requestedBy = app.CreatedBy
 	}
@@ -162,9 +162,6 @@ func (h *Handler) recordAppResourceRecovery(ctx context.Context, app model.Deplo
 			if mount.HostPath == "" && strings.HasPrefix(mount.VolumeName, "opc-vol-"+app.Slug+"-") && volumeNameRegex.MatchString(mount.VolumeName) {
 				record := entry("volume", mount.VolumeName, mount.VolumeName)
 				record.NodeID = mount.StorageNodeID
-				if volumeAction == "recycle" && !h.usesRemoteStorage() {
-					record.State = recoveryPending
-				}
 				entries = append(entries, record)
 			}
 		case deploy.LocalDirectoryVolume:
@@ -189,9 +186,6 @@ func (h *Handler) recordAppResourceRecovery(ctx context.Context, app model.Deplo
 	for _, directory := range directories {
 		record := entry("local_directory", directory.nodeID+":"+path.Join(directory.root, directory.name), directory.name)
 		record.NodeID, record.Root = directory.nodeID, directory.root
-		if volumeAction == "recycle" {
-			record.State = recoveryPending
-		}
 		entries = append(entries, record)
 	}
 	var resourceIDs []string
@@ -481,7 +475,7 @@ func (h *Handler) finishAppResourceRecovery(ctx context.Context, record *model.A
 		}
 	case "volume", "local_directory":
 		if action == "purge" {
-			if err := h.removeRecoveryStorage(ctx, *record); err != nil {
+			if err := h.removeRecoveryStorage(ctx, *record, false); err != nil {
 				return err
 			}
 		}
@@ -535,8 +529,12 @@ func (h *Handler) finishPostgresRecovery(ctx context.Context, record *model.AppR
 	return renameRecoveryDatabase(ctx, conn, record.RecoveryName, record.OriginalName, true)
 }
 
-func (h *Handler) removeRecoveryStorage(ctx context.Context, record model.AppResourceRecovery) error {
-	mounts, err := h.appMountsForRecovery(ctx, uuid.Nil, "", false)
+func (h *Handler) removeRecoveryStorage(ctx context.Context, record model.AppResourceRecovery, duringAppDelete bool) error {
+	appID, slug := uuid.Nil, ""
+	if duringAppDelete {
+		appID, slug = record.ApplicationID, record.AppSlug
+	}
+	mounts, err := h.appMountsForRecovery(ctx, appID, slug, false)
 	if err != nil {
 		return err
 	}
@@ -565,7 +563,8 @@ func (h *Handler) removeRecoveryStorage(ctx context.Context, record model.AppRes
 		if volume == nil || volume.Name != record.OriginalName {
 			continue
 		}
-		if record.VolumeCreatedAt == "" || volume.CreatedAt != record.VolumeCreatedAt || volume.UsageData.RefCount != 0 {
+		if volume.UsageData.RefCount != 0 || (!duringAppDelete && record.VolumeCreatedAt == "") ||
+			(record.VolumeCreatedAt != "" && volume.CreatedAt != record.VolumeCreatedAt) {
 			return errors.New("卷的身份或引用状态已变化，请重新核对")
 		}
 		return inspector.RemoveDockerVolume(ctx, record.OriginalName, false)
@@ -573,23 +572,33 @@ func (h *Handler) removeRecoveryStorage(ctx context.Context, record model.AppRes
 	return nil
 }
 
-func (h *Handler) quarantinePendingAppResources(ctx context.Context, records []model.AppResourceRecovery, volumeAction string) []string {
+func (h *Handler) purgeAppStorage(ctx context.Context, records []model.AppResourceRecovery) error {
+	for _, record := range records {
+		if (record.Kind != "volume" && record.Kind != "local_directory") || record.State == recoveryPurged {
+			continue
+		}
+		if err := h.removeRecoveryStorage(ctx, record, true); err != nil {
+			return err
+		}
+		if err := h.storage.DeployDB().WithContext(ctx).Model(&record).
+			Updates(map[string]any{"state": recoveryPurged, "available_at": nil}).Error; err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (h *Handler) quarantinePendingAppResources(ctx context.Context, records []model.AppResourceRecovery, databaseAction string) []string {
+	if databaseAction != "recycle" {
+		return nil
+	}
 	var warnings []string
 	for _, record := range records {
-		if volumeAction == "recycle" && record.Kind == "volume" && h.usesRemoteStorage() {
-			warnings = append(warnings, record.OriginalName+"：已保留，请由管理员在卷所在 Swarm 节点处理")
-			continue
-		}
-		if volumeAction == "recycle" && (record.Kind == "storage_manual" || record.Kind == "managed_bucket") {
-			warnings = append(warnings, record.OriginalName+"：已保留，需由管理员核对归属")
-			continue
-		}
-		if record.State != recoveryPending {
+		if record.Kind != "postgres" || record.State != recoveryPending {
 			continue
 		}
 		if err := h.quarantineAppResource(ctx, &record); err != nil {
-			logWarning := record.OriginalName + "：" + err.Error()
-			warnings = append(warnings, logWarning)
+			warnings = append(warnings, record.OriginalName+"："+err.Error())
 		}
 	}
 	return warnings
