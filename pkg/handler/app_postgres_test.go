@@ -247,4 +247,35 @@ func TestProvisionApplicationPostgresKeepsSameNamedTablesSeparate(t *testing.T) 
 	if err := h.ensureApplicationPostgres(ctx, unmanaged); !errors.Is(err, errApplicationPostgresNameTaken) {
 		t.Fatalf("pre-existing unmanaged database could be claimed: %v", err)
 	}
+	t.Run("retry resumes a database prepared before deployment failed", func(t *testing.T) {
+		id := uuid.New()
+		resource, err := newApplicationPostgres("retry-app", "fixture-owner", "retry-app", id, source)
+		if err != nil {
+			t.Fatal(err)
+		}
+		stagingName := "opc_provision_" + strings.ReplaceAll(id.String(), "-", "")
+		stagingIdentifier := pgx.Identifier{stagingName}.Sanitize()
+		if _, err := conn.Exec(ctx, "CREATE DATABASE "+stagingIdentifier); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := conn.Exec(ctx, "COMMENT ON DATABASE "+stagingIdentifier+" IS 'opc:application:"+id.String()+"'"); err != nil {
+			t.Fatal(err)
+		}
+		var preparedOID uint32
+		if err := conn.QueryRow(ctx, "SELECT oid FROM pg_database WHERE datname = $1", stagingName).Scan(&preparedOID); err != nil {
+			t.Fatal(err)
+		}
+		for range 2 {
+			if err := h.ensureApplicationPostgres(ctx, resource); err != nil {
+				t.Fatal(err)
+			}
+		}
+		var finalOID uint32
+		if err := conn.QueryRow(ctx, "SELECT oid FROM pg_database WHERE datname = $1", resource.DatabaseName).Scan(&finalOID); err != nil {
+			t.Fatal(err)
+		}
+		if preparedOID != finalOID {
+			t.Fatalf("retry created a different database: prepared OID %d, final OID %d", preparedOID, finalOID)
+		}
+	})
 }

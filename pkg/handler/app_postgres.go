@@ -271,7 +271,7 @@ func (h *Handler) ensureApplicationPostgres(ctx context.Context, resource model.
 	if _, err := conn.Exec(ctx, "SELECT pg_advisory_lock(hashtext($1))", resource.DatabaseName); err != nil {
 		return errors.New("无法锁定应用 PostgreSQL 分配")
 	}
-	var marker string
+	var marker, stagingName string
 	slugAndID := strings.TrimPrefix(resource.ID, "appdb-")
 	split := strings.LastIndex(slugAndID, "--")
 	if split >= 0 && slugAndID != resource.ID && resource.DatabaseName == applicationPostgresName(slugAndID[:split]) {
@@ -280,10 +280,10 @@ func (h *Handler) ensureApplicationPostgres(ctx context.Context, resource model.
 			return errors.New("无法核对应用专属数据库的所属应用")
 		}
 		marker = "opc:application:" + appID.String()
+		stagingName = "opc_provision_" + strings.ReplaceAll(appID.String(), "-", "")
 	}
 
-	var storedMarker string
-	err = conn.QueryRow(ctx, "SELECT COALESCE(shobj_description(oid, 'pg_database'), '') FROM pg_database WHERE datname = $1", resource.DatabaseName).Scan(&storedMarker)
+	storedMarker, err := applicationPostgresMarker(ctx, conn, resource.DatabaseName)
 	if err == nil {
 		if marker != "" && storedMarker != marker {
 			return fmt.Errorf("%w：%s 已存在且不属于当前应用", errApplicationPostgresNameTaken, resource.DatabaseName)
@@ -293,18 +293,51 @@ func (h *Handler) ensureApplicationPostgres(ctx context.Context, resource model.
 	if !errors.Is(err, pgx.ErrNoRows) {
 		return errors.New("无法检查应用专属数据库")
 	}
+	if marker == "" {
+		return createApplicationPostgres(ctx, conn, resource.DatabaseName)
+	}
+
+	preparedMarker, err := applicationPostgresMarker(ctx, conn, stagingName)
+	if err == nil && preparedMarker != marker {
+		stagingName = "opc_provision_" + strings.ReplaceAll(uuid.NewString(), "-", "")
+	} else if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return errors.New("无法检查应用数据库的建库进度")
+	}
+	stagingIdentifier := pgx.Identifier{stagingName}.Sanitize()
+	if preparedMarker != marker {
+		if err := createApplicationPostgres(ctx, conn, stagingName); err != nil {
+			return err
+		}
+		if _, err := conn.Exec(ctx, "COMMENT ON DATABASE "+stagingIdentifier+" IS '"+marker+"'"); err != nil {
+			return errors.New("暂未完成应用数据库的归属登记，请重试部署")
+		}
+	}
+
 	identifier := pgx.Identifier{resource.DatabaseName}.Sanitize()
-	if _, err := conn.Exec(ctx, "CREATE DATABASE "+identifier); err != nil {
+	if _, err := conn.Exec(ctx, "ALTER DATABASE "+stagingIdentifier+" RENAME TO "+identifier); err != nil {
 		var pgErr *pgconn.PgError
 		if errors.As(err, &pgErr) && pgErr.Code == "42P04" {
 			return fmt.Errorf("%w：%s 已存在，请核对数据库归属", errApplicationPostgresNameTaken, resource.DatabaseName)
 		}
-		return errors.New("无法创建应用专属数据库，请核对平台数据库账号的建库权限")
+		return errors.New("暂未完成应用数据库的建库操作，请重试部署")
 	}
-	if marker != "" {
-		if _, err := conn.Exec(ctx, "COMMENT ON DATABASE "+identifier+" IS '"+marker+"'"); err != nil {
-			return errors.New("数据库已创建，但无法登记所属应用，请联系管理员核对数据库归属")
+	return nil
+}
+
+func applicationPostgresMarker(ctx context.Context, conn *pgx.Conn, name string) (string, error) {
+	var marker string
+	err := conn.QueryRow(ctx, "SELECT COALESCE(shobj_description(oid, 'pg_database'), '') FROM pg_database WHERE datname = $1", name).Scan(&marker)
+	return marker, err
+}
+
+func createApplicationPostgres(ctx context.Context, conn *pgx.Conn, name string) error {
+	identifier := pgx.Identifier{name}.Sanitize()
+	if _, err := conn.Exec(ctx, "CREATE DATABASE "+identifier); err != nil {
+		var pgErr *pgconn.PgError
+		if errors.As(err, &pgErr) && pgErr.Code == "42P04" {
+			return fmt.Errorf("%w：%s 已存在，请核对数据库归属", errApplicationPostgresNameTaken, name)
 		}
+		return errors.New("无法创建应用专属数据库，请核对平台数据库账号的建库权限")
 	}
 	return nil
 }
