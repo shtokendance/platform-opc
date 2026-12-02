@@ -305,7 +305,6 @@ func (s *Storage) GetModelsByTenantID(ctx context.Context, tenantID uint64) ([]m
 	return list, err
 }
 
-// SyncTenantModelsFromParent 将父共享空间的 LLM Provider / Model 所有的配置同步至目标部门空间
 type RootKnowledgeQAModel struct {
 	ID                string
 	Name              string
@@ -373,6 +372,7 @@ func (s *Storage) ListRootKnowledgeQAModels(ctx context.Context, rootTenantID ui
 	return result, nil
 }
 
+// SyncTenantModelsFromParent 按类型和名称同步父空间模型，保留子空间已有模型的 ID 和绑定。
 func (s *Storage) SyncTenantModelsFromParent(ctx context.Context, parentTenantID, targetTenantID uint64) error {
 	if parentTenantID == 0 || targetTenantID == 0 || parentTenantID == targetTenantID {
 		return nil
@@ -386,76 +386,76 @@ func (s *Storage) SyncTenantModelsFromParent(ctx context.Context, parentTenantID
 		return nil
 	}
 
-	targetModels, err := s.GetModelsByTenantID(ctx, targetTenantID)
-	if err != nil {
-		return fmt.Errorf("fetch target models: %w", err)
-	}
+	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var targetModels []model.WeKnoraModel
+		err := tx.Where("tenant_id = ?", targetTenantID).Find(&targetModels).Error
+		if err != nil {
+			return fmt.Errorf("fetch target models: %w", err)
+		}
 
-	// 按 Type + Name 建立索引
-	targetModelMap := make(map[string]model.WeKnoraModel, len(targetModels))
-	for _, m := range targetModels {
-		key := fmt.Sprintf("%s:%s", m.Type, m.Name)
-		targetModelMap[key] = m
-	}
+		// 按 Type + Name 建立索引
+		targetModelMap := make(map[string]model.WeKnoraModel, len(targetModels))
+		for _, m := range targetModels {
+			key := fmt.Sprintf("%s:%s", m.Type, m.Name)
+			targetModelMap[key] = m
+		}
 
-	now := time.Now()
-	for _, pm := range parentModels {
-		key := fmt.Sprintf("%s:%s", pm.Type, pm.Name)
-		if existing, exists := targetModelMap[key]; exists {
-			// 更新既有模型配置，保持 Provider / parameters / key / 属性完全同步
-			err := s.db.WithContext(ctx).Model(&model.WeKnoraModel{}).
-				Where("id = ?", existing.ID).
-				Updates(map[string]interface{}{
-					"display_name": pm.DisplayName,
-					"source":       pm.Source,
-					"description":  pm.Description,
-					"parameters":   pm.Parameters,
-					"is_default":   pm.IsDefault,
-					"is_builtin":   pm.IsBuiltin,
-					"managed_by":   pm.ManagedBy,
-					"status":       pm.Status,
-					"updated_at":   now,
-				}).Error
-			if err != nil {
-				return fmt.Errorf("update target model %s (%s): %w", pm.Name, pm.Type, err)
+		now := time.Now()
+		for _, pm := range parentModels {
+			key := fmt.Sprintf("%s:%s", pm.Type, pm.Name)
+			existing, exists := targetModelMap[key]
+			if pm.IsDefault {
+				// 旧模型仍可按 ID 使用，但同类型的默认选择应跟随父空间。
+				if err := tx.Model(&model.WeKnoraModel{}).
+					Where("tenant_id = ? AND type = ? AND is_default = ? AND id <> ?", targetTenantID, pm.Type, true, existing.ID).
+					Update("is_default", false).Error; err != nil {
+					return fmt.Errorf("clear previous target default for type %s: %w", pm.Type, err)
+				}
 			}
-		} else {
-			// 新增模型
-			newModel := model.WeKnoraModel{
-				ID:          uuid.New().String(),
-				TenantID:    targetTenantID,
-				Name:        pm.Name,
-				DisplayName: pm.DisplayName,
-				Type:        pm.Type,
-				Source:      pm.Source,
-				Description: pm.Description,
-				Parameters:  pm.Parameters,
-				IsDefault:   pm.IsDefault,
-				IsBuiltin:   pm.IsBuiltin,
-				ManagedBy:   pm.ManagedBy,
-				Status:      pm.Status,
-				CreatedAt:   now,
-				UpdatedAt:   now,
-			}
-			if err := s.db.WithContext(ctx).Create(&newModel).Error; err != nil {
-				return fmt.Errorf("create target model %s (%s): %w", pm.Name, pm.Type, err)
+			if exists {
+				// 更新既有模型配置，保持 Provider / parameters / key / 属性完全同步
+				err := tx.Model(&model.WeKnoraModel{}).
+					Where("id = ?", existing.ID).
+					Updates(map[string]interface{}{
+						"display_name": pm.DisplayName,
+						"source":       pm.Source,
+						"description":  pm.Description,
+						"parameters":   pm.Parameters,
+						"is_default":   pm.IsDefault,
+						"is_builtin":   pm.IsBuiltin,
+						"managed_by":   pm.ManagedBy,
+						"status":       pm.Status,
+						"updated_at":   now,
+					}).Error
+				if err != nil {
+					return fmt.Errorf("update target model %s (%s): %w", pm.Name, pm.Type, err)
+				}
+			} else {
+				// 新增模型
+				newModel := model.WeKnoraModel{
+					ID:          uuid.New().String(),
+					TenantID:    targetTenantID,
+					Name:        pm.Name,
+					DisplayName: pm.DisplayName,
+					Type:        pm.Type,
+					Source:      pm.Source,
+					Description: pm.Description,
+					Parameters:  pm.Parameters,
+					IsDefault:   pm.IsDefault,
+					IsBuiltin:   pm.IsBuiltin,
+					ManagedBy:   pm.ManagedBy,
+					Status:      pm.Status,
+					CreatedAt:   now,
+					UpdatedAt:   now,
+				}
+				if err := tx.Create(&newModel).Error; err != nil {
+					return fmt.Errorf("create target model %s (%s): %w", pm.Name, pm.Type, err)
+				}
 			}
 		}
-	}
 
-	// 保持与母空间严格一致：软删除子空间中母空间未配置的多余模型（如旧版本废弃模型）
-	parentKeyMap := make(map[string]bool, len(parentModels))
-	for _, pm := range parentModels {
-		parentKeyMap[fmt.Sprintf("%s:%s", pm.Type, pm.Name)] = true
-	}
-	for _, tm := range targetModels {
-		key := fmt.Sprintf("%s:%s", tm.Type, tm.Name)
-		if !parentKeyMap[key] {
-			_ = s.db.WithContext(ctx).Where("id = ?", tm.ID).Delete(&model.WeKnoraModel{}).Error
-		}
-	}
-
-	return nil
+		return nil
+	})
 }
 
 // ListKnowledgeBasesByTenants 根据租户列表批量获取有效知识库（单条 SQL 批量查询，避免循环 HTTP 往返）
