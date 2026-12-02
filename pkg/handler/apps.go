@@ -55,6 +55,7 @@ type AppDetailResponse struct {
 	RecoverableDatabases []string                `json:"recoverable_databases,omitempty"`
 	ConfigFingerprint    string                  `json:"config_fingerprint,omitempty"`
 	CanManage            bool                    `json:"can_manage"`
+	CanDelete            bool                    `json:"can_delete"`
 	ID                   uuid.UUID               `json:"id"`
 	Name                 string                  `json:"name"`
 	Slug                 string                  `json:"slug"`
@@ -261,6 +262,46 @@ func (h *Handler) checkInitialAppReservation(c *gin.Context, slug, reservationID
 	return false
 }
 
+func (h *Handler) firstDeploymentRetryApp(c *gin.Context, slug, id string) *model.DeployedApp {
+	ctx := c.Request.Context()
+	app, err := h.storage.GetAppBySlug(ctx, slug)
+	if errors.Is(err, gorm.ErrRecordNotFound) || (err == nil && app.ID.String() != id) {
+		writeErrorEnvelope(c, http.StatusConflict, "APP_CHANGED", "应用已变化，请刷新后重新部署")
+		return nil
+	}
+	if err != nil {
+		writeErrorEnvelope(c, http.StatusServiceUnavailable, "APP_RESERVATION_UNAVAILABLE", "暂时无法核对应用")
+		return nil
+	}
+	if !h.appVisibleTo(ctx, *app, c.GetString(appOwnerKey)) || !h.canManageApp(ctx, app, c.GetString(appOwnerKey)) {
+		writeErrorEnvelope(c, http.StatusForbidden, "APP_FORBIDDEN", "只有创建人或管理员可以重新部署此应用")
+		return nil
+	}
+	return app
+}
+
+func (h *Handler) allowFirstDeploymentRetry(c *gin.Context, app *model.DeployedApp) bool {
+	if app.CurrentVersion != 0 || app.Status != model.AppStatusFailed {
+		writeErrorEnvelope(c, http.StatusConflict, "APP_CHANGED", "应用已变化，请刷新后重新部署")
+		return false
+	}
+	if !h.allowAppChange(c, app.Slug) {
+		return false
+	}
+	var attempt model.AppDeploymentVersion
+	err := h.storage.DeployDB().WithContext(c.Request.Context()).Where("app_slug = ?", app.Slug).
+		Order("created_at DESC, id DESC").First(&attempt).Error
+	if err == nil && attempt.DeliveryRevision != uuid.Nil && !deliveryProgress(attempt, time.Now()).RetrySafe {
+		writeErrorEnvelope(c, http.StatusConflict, "APP_RETRY_NOT_READY", "上一轮部署尚未完成清理或需要恢复，请先查看部署日志")
+		return false
+	}
+	if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+		writeErrorEnvelope(c, http.StatusServiceUnavailable, "APP_RESERVATION_UNAVAILABLE", "暂时无法核对上一次部署")
+		return false
+	}
+	return true
+}
+
 func (h *Handler) assignedAppURL(slug string) string {
 	domain := h.cfg.AppDeploy.IntranetRootDomain
 	if domain == "" {
@@ -417,12 +458,16 @@ func (h *Handler) PublishApp(c *gin.Context) {
 		c.JSON(http.StatusConflict, gin.H{"error": fmt.Sprintf("应用 '%s' 正在执行部署或回退中，请稍候再试", slug)})
 		return
 	}
-	if !h.checkAppOwner(c, slug, true) {
-		h.unlockDeploySlug(slug)
-		return
-	}
 	reservationID := c.PostForm("reservation_id")
-	if !h.checkInitialAppReservation(c, slug, reservationID) {
+	var retryApp *model.DeployedApp
+	if retryID := c.PostForm("retry_app_id"); retryID != "" {
+		retryApp = h.firstDeploymentRetryApp(c, slug, retryID)
+		if retryApp == nil {
+			h.unlockDeploySlug(slug)
+			return
+		}
+		reservationID = retryApp.ReservationID
+	} else if !h.checkAppOwner(c, slug, true) || !h.checkInitialAppReservation(c, slug, reservationID) {
 		h.unlockDeploySlug(slug)
 		return
 	}
@@ -444,6 +489,11 @@ func (h *Handler) PublishApp(c *gin.Context) {
 			c.JSON(http.StatusOK, receipt)
 			return
 		}
+	}
+
+	if retryApp != nil && !h.allowFirstDeploymentRetry(c, retryApp) {
+		h.unlockDeploySlug(slug)
+		return
 	}
 
 	port := 8080
@@ -721,6 +771,11 @@ func (h *Handler) PublishApp(c *gin.Context) {
 			return
 		}
 	}
+	if retryApp != nil && deliveryRevisionID == uuid.Nil {
+		h.unlockDeploySlug(slug)
+		writeErrorEnvelope(c, http.StatusConflict, "APP_DELIVERY_REQUIRED", "请在当前应用下重新核对交付内容后发布")
+		return
+	}
 	if deliveryRevisionID == uuid.Nil && !h.allowChangeAfterMigration(c, slug) {
 		h.unlockDeploySlug(slug)
 		return
@@ -796,7 +851,8 @@ func (h *Handler) PublishApp(c *gin.Context) {
 	var previousAppExists bool
 	appID := uuid.New()
 	if previous, err := h.storage.GetAppBySlug(ctx, slug); err == nil {
-		if (reservationID != "" || previous.CurrentVersion == 0) && previous.ReservationID != reservationID {
+		if (retryApp != nil && previous.ID != retryApp.ID) ||
+			((reservationID != "" || previous.CurrentVersion == 0) && previous.ReservationID != reservationID) {
 			h.unlockDeploySlug(slug)
 			writeErrorEnvelope(c, http.StatusConflict, "APP_RESERVATION_CHANGED", "应用草稿已变化，请回到第一步重新占用")
 			return
@@ -950,7 +1006,16 @@ func (h *Handler) PublishApp(c *gin.Context) {
 		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "deployment artifacts could not be archived"})
 		return
 	}
-	if err := h.storage.SavePublishedAppAndVersion(ctx, deployedApp, verRecord); err != nil {
+	saveDeployment := h.storage.SavePublishedAppAndVersion
+	if retryApp != nil {
+		if deployedApp.ID != retryApp.ID {
+			h.unlockDeploySlug(slug)
+			writeErrorEnvelope(c, http.StatusConflict, "APP_CHANGED", "请在当前应用下重新核对交付内容后发布")
+			return
+		}
+		saveDeployment = h.storage.SaveRetriedFirstAppDeployment
+	}
+	if err := saveDeployment(ctx, deployedApp, verRecord); err != nil {
 		h.unlockDeploySlug(slug)
 		c.JSON(503, gin.H{"error": fmt.Sprintf("version record could not be saved: %v", err)})
 		return
@@ -1335,6 +1400,7 @@ func (h *Handler) appView(c *gin.Context, app model.DeployedApp, resources []con
 	owner := c.GetString(appOwnerKey)
 	isHistorical := app.CreatedBy == ""
 	view.CanManage = h.canManageApp(c.Request.Context(), &app, owner)
+	view.CanDelete = h.isAppCreator(&app, owner)
 	if isHistorical && owner != "" {
 		view.CreatedBy = owner
 	}
@@ -1356,7 +1422,7 @@ func (h *Handler) ListApps(c *gin.Context) {
 	onlineResources := h.loadEffectiveOnlineResources(ctx)
 	result := make([]AppDetailResponse, 0, len(apps))
 	for _, app := range apps {
-		if !appVisibleTo(app, c.GetString(appOwnerKey)) {
+		if !h.appVisibleTo(ctx, app, c.GetString(appOwnerKey)) {
 			continue
 		}
 		result = append(result, h.appView(c, app, onlineResources))
@@ -1373,7 +1439,7 @@ func (h *Handler) GetApp(c *gin.Context) {
 	ctx := c.Request.Context()
 	slug := strings.TrimSpace(strings.ToLower(c.Param("slug")))
 	app, err := h.storage.GetAppBySlug(ctx, slug)
-	if err != nil || !appVisibleTo(*app, c.GetString(appOwnerKey)) {
+	if err != nil || !h.appVisibleTo(ctx, *app, c.GetString(appOwnerKey)) {
 		c.JSON(http.StatusNotFound, gin.H{"error": "app not found"})
 		return
 	}
@@ -1427,8 +1493,15 @@ func (h *Handler) GetApp(c *gin.Context) {
 	c.JSON(http.StatusOK, view)
 }
 
-func appVisibleTo(app model.DeployedApp, owner string) bool {
-	return owner == "" || app.CurrentVersion > 0 || app.CreatedBy == owner
+func (h *Handler) appVisibleTo(ctx context.Context, app model.DeployedApp, owner string) bool {
+	if owner == "" || app.CurrentVersion > 0 || app.CreatedBy == owner {
+		return true
+	}
+	if app.Status == model.AppStatusDraft {
+		return false
+	}
+	admin, err := h.storage.IsAppAdmin(ctx, app.Slug, owner)
+	return err == nil && admin
 }
 
 // GetAppLogs GET /api/v1/apps/:slug/logs 获取应用在服务端的容器实时运行日志与构建日志

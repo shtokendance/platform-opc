@@ -700,6 +700,14 @@ func (s *Storage) CreateAppVersion(ctx context.Context, ver *model.AppDeployment
 
 // SavePublishedAppAndVersion 原子写入应用主表与版本发布记录，若任一步骤失败则整体回滚，避免产生悬挂的 building 状态
 func (s *Storage) SavePublishedAppAndVersion(ctx context.Context, app *model.DeployedApp, ver *model.AppDeploymentVersion) error {
+	return s.savePublishedAppAndVersion(ctx, app, ver, false)
+}
+
+func (s *Storage) SaveRetriedFirstAppDeployment(ctx context.Context, app *model.DeployedApp, ver *model.AppDeploymentVersion) error {
+	return s.savePublishedAppAndVersion(ctx, app, ver, true)
+}
+
+func (s *Storage) savePublishedAppAndVersion(ctx context.Context, app *model.DeployedApp, ver *model.AppDeploymentVersion, retryFirst bool) error {
 	db := s.DeployDB()
 	_ = db.AutoMigrate(&model.DeployedApp{}, &model.AppDeploymentVersion{})
 	return db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
@@ -710,6 +718,10 @@ func (s *Storage) SavePublishedAppAndVersion(ctx context.Context, app *model.Dep
 		}
 		var existing model.DeployedApp
 		err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("slug = ?", app.Slug).First(&existing).Error
+		if retryFirst && (errors.Is(err, gorm.ErrRecordNotFound) || err == nil &&
+			(existing.ID != app.ID || existing.CurrentVersion != 0 || existing.Status != model.AppStatusFailed)) {
+			return fmt.Errorf("first deployment retry target changed before publication")
+		}
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			if app.ReservationID != "" {
 				return gorm.ErrRecordNotFound

@@ -136,7 +136,13 @@ func TestInitialAppReservationAndVisibility(t *testing.T) {
 		t.Helper()
 		var payload bytes.Buffer
 		writer := multipart.NewWriter(&payload)
-		fields["slug"], fields["reservation_id"] = slug, reservation
+		fields["slug"] = slug
+		actor := owners[winner]
+		if fields["retry_app_id"] == "" {
+			fields["reservation_id"] = reservation
+		} else {
+			actor = owners[loser]
+		}
 		artifacts := map[string][]byte{"app_tar": source.Bytes(), "skill_zip": []byte("test skill")}
 		if path == "/archive" {
 			artifacts["delivery_plan"] = []byte(plan)
@@ -161,7 +167,7 @@ func TestInitialAppReservationAndVisibility(t *testing.T) {
 			t.Fatal(err)
 		}
 		req := httptest.NewRequest(http.MethodPost, path, &payload)
-		req.Header.Set("X-Test-Owner", owners[winner])
+		req.Header.Set("X-Test-Owner", actor)
 		req.Header.Set("Content-Type", writer.FormDataContentType())
 		response := httptest.NewRecorder()
 		router.ServeHTTP(response, req)
@@ -177,6 +183,64 @@ func TestInitialAppReservationAndVisibility(t *testing.T) {
 	published, err := h.storage.GetAppBySlug(t.Context(), slug)
 	if err != nil || published.ID != draft.ID {
 		t.Fatalf("first publish did not retain the reserved app identity: %#v %v", published, err)
+	}
+	admin := owners[loser]
+	if err := h.storage.AddAppAdmin(t.Context(), &model.AppAdmin{AppSlug: slug, OwnerID: admin, UserID: admin}); err != nil {
+		t.Fatal(err)
+	}
+	db := h.storage.DeployDB().WithContext(t.Context())
+	if err := db.Model(&model.DeployedApp{}).Where("id = ?", draft.ID).Update("status", model.AppStatusFailed).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Model(&model.AppDeploymentVersion{}).Where("app_slug = ?", slug).
+		Updates(map[string]any{"status": model.AppStatusFailed, "delivery_step": deliveryCleanup, "delivery_failure_kind": "build"}).Error; err != nil {
+		t.Fatal(err)
+	}
+	for _, route := range []string{"/visible", "/visible/" + slug} {
+		v := request(http.MethodGet, route, admin, "")
+		if v.Code != http.StatusOK || !strings.Contains(v.Body.String(), slug) || !strings.Contains(v.Body.String(), `"can_manage":true`) || !strings.Contains(v.Body.String(), `"can_delete":false`) ||
+			strings.Contains(v.Body.String(), reservation) {
+			t.Errorf("admin cannot find failed application or can see the creator's token: %d %s", v.Code, v.Body)
+		}
+	}
+	if v := request(http.MethodGet, "/visible/"+slug, "ordinary-member", ""); v.Code != http.StatusNotFound {
+		t.Fatalf("failed application visible to a member: %d %s", v.Code, v.Body)
+	}
+	if v := request(http.MethodPost, "/submit", "ordinary-member", "slug="+slug+"&name=Retry&retry_app_id="+draft.ID.String()); v.Code != http.StatusForbidden {
+		t.Fatalf("ordinary member could submit retry: %d %s", v.Code, v.Body)
+	}
+	if v := request(http.MethodDelete, "/discard/"+slug, admin, ""); v.Code != http.StatusForbidden {
+		t.Fatalf("administrator can delete the application: %d %s", v.Code, v.Body)
+	}
+	retryRevision := uuid.NewString()
+	if v := submit("/archive", map[string]string{"revision": retryRevision, "retry_app_id": draft.ID.String()}); v.Code != http.StatusConflict ||
+		!strings.Contains(v.Body.String(), "APP_DELIVERY_PENDING") {
+		t.Errorf("retry archive must wait for cleanup: %d %s", v.Code, v.Body)
+	}
+	if err := db.Model(&model.AppDeploymentVersion{}).Where("app_slug = ?", slug).Update("delivery_step", "").Error; err != nil {
+		t.Fatal(err)
+	}
+	if v := submit("/archive", map[string]string{"revision": retryRevision, "retry_app_id": uuid.NewString()}); v.Code != http.StatusConflict {
+		t.Fatalf("stale application identity was not rejected: %d %s", v.Code, v.Body)
+	}
+	if v := submit("/archive", map[string]string{"revision": retryRevision, "retry_app_id": draft.ID.String()}); v.Code != http.StatusCreated {
+		t.Fatalf("administrator could not archive a first retry: %d %s", v.Code, v.Body)
+	}
+	retryFields := map[string]string{"name": "Retry", "request_id": "admin-retry", "container_port": "8080",
+		"delivery_revision": retryRevision, "storage_mounts": "[]", "retry_app_id": draft.ID.String()}
+	if v := submit("/submit", retryFields); v.Code != http.StatusAccepted {
+		t.Fatalf("administrator could not submit a first retry: %d %s", v.Code, v.Body)
+	}
+	if v := submit("/submit", retryFields); v.Code != http.StatusOK {
+		t.Fatalf("retry request was not idempotent: %d %s", v.Code, v.Body)
+	}
+	published, err = h.storage.GetAppBySlug(t.Context(), slug)
+	if err != nil || published.ID != draft.ID || published.CreatedBy != owners[winner] || published.ReservationID != reservation {
+		t.Fatalf("admin retry changed original identity: %#v %v", published, err)
+	}
+	var attempted model.AppDeploymentVersion
+	if err := db.Where("app_slug = ? AND request_id = ?", slug, "admin-retry").First(&attempted).Error; err != nil || attempted.CreatedBy != admin {
+		t.Fatalf("retry was not attributed to the administrator: %#v %v", attempted, err)
 	}
 }
 
