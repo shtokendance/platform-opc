@@ -1,6 +1,6 @@
 // TASK-P07（INT-120）测试：假 knowledge（httptest）+ sqlite state + 假 WeKnora
 // sqlite + 兼容桥。覆盖：search 规范化与重授权、read/file 逐空间可见性与
-// Viewer 下载 403 透传、桥超时 502 UPSTREAM_UNAVAILABLE、缺Bearer 401。
+// Viewer 下载 403 透传、检索超时 504 UPSTREAM_TIMEOUT、缺 Bearer 401。
 package handler
 
 import (
@@ -134,8 +134,8 @@ func TestKnowledgeSearch_UpstreamTimeout(t *testing.T) {
 	w := doPostJSON(t, r, "/integration/v1/knowledge/search", gin.H{
 		"tenant_id": "1001", "knowledge_base_id": "kb-9", "query": "q",
 	}, platformAccessHeaders(t, s, link.ID))
-	if w.Code != http.StatusBadGateway || errorCode(t, w) != errCodeUpstreamUnavailable {
-		t.Fatalf("timeout = %d/%s, want 502/%s", w.Code, errorCode(t, w), errCodeUpstreamUnavailable)
+	if w.Code != http.StatusGatewayTimeout || errorCode(t, w) != errCodeUpstreamTimeout || !strings.Contains(w.Body.String(), `"retries":3`) {
+		t.Fatalf("timeout = %d/%s", w.Code, w.Body.String())
 	}
 }
 

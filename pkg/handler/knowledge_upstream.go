@@ -92,8 +92,7 @@ func newKnowledgeUpstream(baseURL string) *knowledgeUpstream {
 	}
 }
 
-// invoke 执行一次 knowledge 调用：解析统一信封，业务错误返回 *upstreamError，
-// 传输层错误返回 errUpstreamUnavailable（调用方映射 502）。
+// invoke 解析 knowledge 统一信封。带有知识库重试额度的只读请求可在传输故障后重试。
 // 当 tenantID 非空时，注入 X-Tenant-ID 请求头进行空间上下文切换。
 func (u *knowledgeUpstream) invoke(ctx context.Context, method, path, bearer, tenantID string, body io.Reader) (json.RawMessage, error) {
 	if u.baseURL == "" {
@@ -112,15 +111,26 @@ func (u *knowledgeUpstream) invoke(ctx context.Context, method, path, bearer, te
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
+	if budget, ok := ctx.Value(knowledgeRetryKey{}).(*knowledgeRetryBudget); ok {
+		return u.invokeKnowledgeWithRetry(req, budget)
+	}
+	return u.invokeOnce(req)
+}
+
+func (u *knowledgeUpstream) invokeOnce(req *http.Request) (json.RawMessage, error) {
 	resp, err := u.client.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("%w: %v", errUpstreamUnavailable, err)
+		return nil, fmt.Errorf("%w: %w", errUpstreamUnavailable, err)
 	}
 	defer func() { _ = resp.Body.Close() }()
+	_, retryableRead := req.Context().Value(knowledgeRetryKey{}).(*knowledgeRetryBudget)
+	if retryableRead && resp.StatusCode == http.StatusUnauthorized {
+		return nil, &upstreamError{Status: resp.StatusCode}
+	}
 
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 32<<20))
-	if err != nil {
-		return nil, fmt.Errorf("%w: read body: %v", errUpstreamUnavailable, err)
+	if err != nil && (!retryableRead || resp.StatusCode < 400) {
+		return nil, fmt.Errorf("%w: read body: %w", errUpstreamUnavailable, err)
 	}
 	var envelope upstreamResponse
 	if len(raw) > 0 && json.Valid(raw) {
