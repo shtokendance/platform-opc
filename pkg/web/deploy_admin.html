@@ -1533,12 +1533,11 @@
           document.body.removeChild(textarea);
         },
         async deleteApp(app) {
-          const confirmMsg = `【高危操作确认】\n确定彻底删除应用「${app.name}」(${app.slug}) 吗？\n\n执行后系统将级联完成以下操作：\n1. 下线并注销 CapRover 容器与域名路由\n2. 清除 MinIO 对象存储中的所有版本构建包与技能包 (opc-apps/apps/${app.slug}/)\n3. 清除数据库中的应用元数据与全部版本记录\n\n此操作不可撤销，是否继续？`;
+          const confirmMsg = `【高危操作确认】\n确定彻底删除应用「${app.name}」(${app.slug}) 吗？\n\n执行后系统将级联完成以下操作：\n1. 下线并注销 CapRover 容器与域名路由\n2. 清除 MinIO 对象存储中的所有版本构建包与技能包 (opc-apps/apps/${app.slug}/)\n3. 清除数据库中的应用元数据与全部版本记录\n4. 直接清除应用专属挂载存储\n\n此操作不可撤销，是否继续？`;
           if (!confirm(confirmMsg)) return;
-          const recycleVolumes = confirm('是否将专属持久化存储移入回收站？点击「取消」将保留存储。');
           app.isDeleting = true;
           try {
-            const query = new URLSearchParams({ volume_action: recycleVolumes ? 'recycle' : 'retain', database_action: 'retain' });
+            const query = new URLSearchParams({ purge_volumes: 'true', database_action: 'retain' });
             if (app.id) query.set('app_id', app.id);
             const url = `/admin/api/deploy/apps/${encodeURIComponent(app.slug)}?${query}`;
             const res = await fetch(url, { method: 'DELETE' });

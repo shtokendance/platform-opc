@@ -755,13 +755,19 @@ func TestDeleteApplicationLocalStorage(t *testing.T) {
 	const node = "012345678901234567890abcd"
 	const root = "/data-vdc"
 	for _, tc := range []struct {
-		name  string
-		query string
-		state string
+		name   string
+		query  string
+		state  string
+		status int
+		calls  string
 	}{
-		{"retain", "", recoveryRetained},
-		{"recycle", "?volume_action=recycle", recoveryQuarantined},
-		{"legacy purge flag", "?purge_volumes=true", recoveryQuarantined},
+		{"retain", "", recoveryRetained, http.StatusOK, "service"},
+		{"direct delete", "?volume_action=purge", recoveryPurged, http.StatusOK, "service,storage"},
+		{"legacy purge flag", "?purge_volumes=true", recoveryPurged, http.StatusOK, "service,storage"},
+		{"backup not downloaded", "?purge_volumes=true&export_mode=export_and_delete", "", http.StatusConflict, ""},
+		{"backup downloaded", "?purge_volumes=true&export_mode=export_and_delete", recoveryPurged, http.StatusOK, "service,storage"},
+		{"cleanup failure", "?purge_volumes=true", recoveryRetained, http.StatusBadGateway, "service,storage"},
+		{"old recycle request", "?volume_action=recycle", "", http.StatusConflict, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h, r := setupTestAppHandler(t)
@@ -788,7 +794,11 @@ func TestDeleteApplicationLocalStorage(t *testing.T) {
 					fmt.Fprint(w, `{"status":100}`)
 				case "/api/v2/user/system/application-storage/paths/":
 					calls <- "storage"
-					http.NotFound(w, req)
+					if tc.name == "cleanup failure" {
+						http.NotFound(w, req)
+					} else {
+						fmt.Fprint(w, `{"status":100}`)
+					}
 				default:
 					http.NotFound(w, req)
 				}
@@ -796,24 +806,48 @@ func TestDeleteApplicationLocalStorage(t *testing.T) {
 			defer server.Close()
 			h.SetCapRoverClient(deploy.NewCapRoverClient(server.URL, "password", "apps.example.test"))
 			url := "/api/v1/apps/" + slug + tc.query
+			if strings.HasPrefix(tc.name, "backup ") {
+				if err := h.storage.DeployDB().AutoMigrate(&model.AppVolumeBackup{}); err != nil {
+					t.Fatal(err)
+				}
+				now := time.Now().UTC()
+				backup := &model.AppVolumeBackup{ID: uuid.New(), AppSlug: slug, AppName: slug, OwnerID: "fixture",
+					ObjectKey: "fixture.tar.gz", Filename: "fixture.tar.gz", Status: "ready", ExpiresAt: now.Add(time.Hour)}
+				if tc.name == "backup downloaded" {
+					backup.DownloadedAt = &now
+					if err := h.resolveArtifactStore(ctx).PutObject(ctx, backup.ObjectKey, []byte("fixture archive"), "application/gzip"); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if err := h.storage.CreateAppVolumeBackup(ctx, backup); err != nil {
+					t.Fatal(err)
+				}
+				url += "&backup_id=" + backup.ID.String()
+			}
 			w := httptest.NewRecorder()
 			r.ServeHTTP(w, httptest.NewRequest(http.MethodDelete, url, nil))
-			if w.Code != http.StatusOK {
-				t.Fatalf("got %d, want %d: %s", w.Code, http.StatusOK, w.Body)
+			if w.Code != tc.status {
+				t.Fatalf("got %d, want %d: %s", w.Code, tc.status, w.Body)
 			}
 			close(calls)
 			var got []string
 			for call := range calls {
 				got = append(got, call)
 			}
-			want := "service"
+			want := tc.calls
 
 			if strings.Join(got, ",") != want {
 				t.Fatalf("got calls %v, want %s", got, want)
 			}
 			_, err = h.storage.GetAppBySlug(ctx, slug)
-			if !errors.Is(err, gorm.ErrRecordNotFound) {
-				t.Fatalf("unexpected app retention: %v", err)
+			if tc.status == http.StatusOK && !errors.Is(err, gorm.ErrRecordNotFound) {
+				t.Fatalf("application still exists: %v", err)
+			}
+			if tc.status != http.StatusOK && err != nil {
+				t.Fatalf("failed delete must leave application available for retry: %v", err)
+			}
+			if tc.state == "" {
+				return
 			}
 			var record model.AppResourceRecovery
 			if err := h.storage.DeployDB().First(&record, "application_id = ?", id).Error; err != nil ||
@@ -824,10 +858,9 @@ func TestDeleteApplicationLocalStorage(t *testing.T) {
 	}
 }
 
-func TestDeleteRemoteSwarmNamedVolumeIsRetainedForManualReview(t *testing.T) {
+func TestDeleteRemoteSwarmNamedVolumeReportsUnsupportedBeforeStoppingService(t *testing.T) {
 	h, router := setupTestAppHandler(t)
 	const slug = "swarm-app"
-	const volume = "opc-vol-swarm-app-data"
 	id := uuid.New()
 	app := &model.DeployedApp{ID: id, Slug: slug, Name: "Fixture", Status: model.AppStatusRunning,
 		StorageMountsJSON: `[{"container_path":"/app/data","storage_backend":"docker-volume","volume_name":"opc-vol-swarm-app-data"}]`}
@@ -839,6 +872,7 @@ func TestDeleteRemoteSwarmNamedVolumeIsRetainedForManualReview(t *testing.T) {
 		case "/api/v2/login":
 			fmt.Fprint(w, `{"status":100,"data":{"token":"fixture"}}`)
 		case "/api/v2/user/apps/appDefinitions/delete":
+			t.Error("must not stop the service if its volume cannot be deleted")
 			fmt.Fprint(w, `{"status":100}`)
 		default:
 			http.NotFound(w, req)
@@ -847,13 +881,11 @@ func TestDeleteRemoteSwarmNamedVolumeIsRetainedForManualReview(t *testing.T) {
 	defer server.Close()
 	h.SetCapRoverClient(deploy.NewCapRoverClient(server.URL, "fixture", "apps.example.test"))
 	w := httptest.NewRecorder()
-	router.ServeHTTP(w, httptest.NewRequest(http.MethodDelete, "/api/v1/apps/"+slug+"?volume_action=recycle", nil))
-	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "Swarm") {
-		t.Fatalf("expected a manual recovery warning: %d %s", w.Code, w.Body)
+	router.ServeHTTP(w, httptest.NewRequest(http.MethodDelete, "/api/v1/apps/"+slug+"?purge_volumes=true", nil))
+	if w.Code != http.StatusNotImplemented || !strings.Contains(w.Body.String(), "Swarm") {
+		t.Fatalf("expected an explicit unsupported-volume error: %d %s", w.Code, w.Body)
 	}
-	var record model.AppResourceRecovery
-	if err := h.storage.DeployDB().First(&record, "application_id = ? AND kind = ?", id, "volume").Error; err != nil ||
-		record.State != recoveryRetained || record.OriginalName != volume {
-		t.Fatalf("expected retained Swarm volume: %+v (%v)", record, err)
+	if _, err := h.storage.GetAppBySlug(t.Context(), slug); err != nil {
+		t.Fatalf("application must stay available: %v", err)
 	}
 }

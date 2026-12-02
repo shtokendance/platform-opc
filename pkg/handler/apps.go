@@ -1819,9 +1819,13 @@ func (h *Handler) AdminDeleteDeployApp(c *gin.Context) {
 	databaseAction := c.DefaultQuery("database_action", "retain")
 	volumeAction := c.DefaultQuery("volume_action", "retain")
 	if c.Query("volume_action") == "" && c.Query("purge_volumes") == "true" {
-		volumeAction = "recycle"
+		volumeAction = "purge"
 	}
-	if (databaseAction != "retain" && databaseAction != "recycle") || (volumeAction != "retain" && volumeAction != "recycle") {
+	if volumeAction == "recycle" {
+		writeErrorEnvelope(c, http.StatusConflict, "APP_STORAGE_ACTION_CHANGED", "存储删除操作已更新，请使用新版客户端重新选择删除方式")
+		return
+	}
+	if (databaseAction != "retain" && databaseAction != "recycle") || (volumeAction != "retain" && volumeAction != "purge") {
 		writeErrorEnvelope(c, http.StatusBadRequest, "APP_RECOVERY_INVALID", "无效的资源保留选项")
 		return
 	}
@@ -1854,7 +1858,7 @@ func (h *Handler) AdminDeleteDeployApp(c *gin.Context) {
 
 	cleanCtx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
-	records, err := h.recordAppResourceRecovery(cleanCtx, *app, c.GetString(appOwnerKey), databaseAction, volumeAction)
+	records, err := h.recordAppResourceRecovery(cleanCtx, *app, c.GetString(appOwnerKey), databaseAction)
 	if err != nil {
 		writeErrorEnvelope(c, http.StatusConflict, "APP_STORAGE_UNVERIFIED", err.Error())
 		return
@@ -1864,12 +1868,19 @@ func (h *Handler) AdminDeleteDeployApp(c *gin.Context) {
 		writeErrorEnvelope(c, http.StatusConflict, "APP_DATABASE_UNVERIFIED", "未找到可核对归属的平台专属 PostgreSQL 数据库")
 		return
 	}
+	if volumeAction == "purge" && h.usesRemoteStorage() &&
+		slices.ContainsFunc(records, func(record model.AppResourceRecovery) bool {
+			return record.Kind == "volume" && record.State != recoveryPurged
+		}) {
+		writeErrorEnvelope(c, http.StatusNotImplemented, "APP_STORAGE_DELETE_UNSUPPORTED", "远程 Swarm 命名卷需要在卷所在节点清理，应用尚未下线")
+		return
+	}
 	if isDraft {
 		if err := h.storage.DeleteAppDraft(ctx, app); err != nil {
 			writeErrorEnvelope(c, http.StatusConflict, "APP_RESERVATION_CHANGED", "应用草稿已变化，请刷新后重试")
 			return
 		}
-		warnings := h.quarantinePendingAppResources(cleanCtx, records, volumeAction)
+		warnings := h.quarantinePendingAppResources(cleanCtx, records, databaseAction)
 		c.JSON(http.StatusOK, gin.H{"code": 0, "discarded_reservation_id": app.ReservationID, "recovery_warnings": warnings})
 		return
 	}
@@ -1879,11 +1890,17 @@ func (h *Handler) AdminDeleteDeployApp(c *gin.Context) {
 			writeErrorEnvelope(c, http.StatusBadGateway, "APP_SERVICE_DELETE_FAILED", err.Error())
 			return
 		}
-	} else if appID != "" || ((databaseAction == "recycle" || volumeAction == "recycle") && len(records) > 0) {
+	} else if appID != "" || ((databaseAction == "recycle" || volumeAction == "purge") && len(records) > 0) {
 		writeErrorEnvelope(c, http.StatusBadGateway, "APP_SERVICE_DELETE_FAILED", "未连接 Deploy，无法确认应用已下线")
 		return
 	}
 
+	if volumeAction == "purge" {
+		if err := h.purgeAppStorage(cleanCtx, records); err != nil {
+			writeErrorEnvelope(c, http.StatusBadGateway, "APP_STORAGE_DELETE_FAILED", "应用已下线，存储清理未完成，请重试删除。"+err.Error())
+			return
+		}
+	}
 	if store := h.resolveArtifactStore(cleanCtx); store != nil {
 		if err := store.DeleteAppPrefix(cleanCtx, slug); err != nil {
 			log.Printf("[AdminDeleteDeployApp][%s] ArtifactStore DeleteAppPrefix warning: %v", slug, err)
@@ -1897,7 +1914,7 @@ func (h *Handler) AdminDeleteDeployApp(c *gin.Context) {
 		}
 		return
 	}
-	warnings := h.quarantinePendingAppResources(cleanCtx, records, volumeAction)
+	warnings := h.quarantinePendingAppResources(cleanCtx, records, databaseAction)
 
 	c.JSON(http.StatusOK, gin.H{
 		"code":              0,
