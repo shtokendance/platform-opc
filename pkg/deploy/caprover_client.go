@@ -818,14 +818,18 @@ func (c *CapRoverClient) CheckDeployedRuntime(ctx context.Context, slug, expecte
 }
 
 func (c *CapRoverClient) ObserveDeployedRuntime(ctx context.Context, slug, expectedImage string) (running bool, detail string, observed bool) {
-	return c.observeDeployedRuntime(ctx, slug, expectedImage, "")
+	return c.observeDeployedRuntime(ctx, slug, expectedImage, "", false)
+}
+
+func (c *CapRoverClient) ObserveAppRuntime(ctx context.Context, slug, activeImage string) (running bool, detail string, observed bool) {
+	return c.observeDeployedRuntime(ctx, slug, activeImage, "", activeImage == "")
 }
 
 func (c *CapRoverClient) ObserveRuntimeRestart(ctx context.Context, slug, operationID string) (running bool, detail string, observed bool) {
-	return c.observeDeployedRuntime(ctx, slug, "", operationID)
+	return c.observeDeployedRuntime(ctx, slug, "", operationID, false)
 }
 
-func (c *CapRoverClient) observeDeployedRuntime(ctx context.Context, slug, expectedImage, operationID string) (running bool, detail string, observed bool) {
+func (c *CapRoverClient) observeDeployedRuntime(ctx context.Context, slug, expectedImage, operationID string, anyImage bool) (running bool, detail string, observed bool) {
 	runtimeURL := fmt.Sprintf("%s/api/v2/user/apps/runtime/%s", c.baseURL, url.PathEscape(slug))
 	requestCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
@@ -882,6 +886,9 @@ func (c *CapRoverClient) observeDeployedRuntime(ctx context.Context, slug, expec
 				fmt.Sprintf("新实例已启动 %d/%d，仍在运行的旧实例 %d", data.RolloutRunning, *data.DesiredInstances, data.PreviousRunning), true
 		}
 		matchesImage := func(image string) bool {
+			if anyImage {
+				return true
+			}
 			image = strings.TrimSpace(image)
 			if !strings.Contains(expectedImage, "@") {
 				image = strings.SplitN(image, "@", 2)[0]

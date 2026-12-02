@@ -89,7 +89,7 @@ func (h *Handler) GetAppMetrics(c *gin.Context) {
 				serverAvail = d.Available
 			}
 			if len(mounts) > 0 {
-				details := describeSwarmMounts(snapshot, slug, mounts)
+				details := describeSwarmMounts(snapshot, slug, mounts, app.Status)
 				h.enrichSwarmMountStats(ctx, details)
 				persistentMounts = len(details)
 				for _, m := range details {

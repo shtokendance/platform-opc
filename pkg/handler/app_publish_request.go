@@ -91,7 +91,11 @@ func (h *Handler) checkDeliveryStartup(ctx context.Context, attempt model.AppDep
 	}
 	targetRunning := false
 	if attempt.DeployedImageName != "" {
-		targetRunning, _ = client.CheckDeployedRuntime(probeCtx, attempt.AppSlug, attempt.DeployedImageName)
+		var observed bool
+		targetRunning, _, observed = client.ObserveDeployedRuntime(probeCtx, attempt.AppSlug, attempt.DeployedImageName)
+		if !observed {
+			return nil, fmt.Errorf("暂时无法获取本次部署的容器运行状态，请稍后重试")
+		}
 	}
 	activeVersion, activeRunning := 0, false
 	if active != nil {
@@ -100,7 +104,11 @@ func (h *Handler) checkDeliveryStartup(ctx context.Context, attempt model.AppDep
 			if active.DeployedImageName == attempt.DeployedImageName {
 				activeRunning = targetRunning
 			} else {
-				activeRunning, _ = client.CheckDeployedRuntime(probeCtx, attempt.AppSlug, active.DeployedImageName)
+				var observed bool
+				activeRunning, _, observed = client.ObserveDeployedRuntime(probeCtx, attempt.AppSlug, active.DeployedImageName)
+				if !observed {
+					return nil, fmt.Errorf("暂时无法获取当前生效版本的容器运行状态，请稍后重试")
+				}
 			}
 		}
 	}
@@ -123,6 +131,12 @@ func (h *Handler) addDeliveryLogs(ctx context.Context, attempt model.AppDeployme
 	}
 	receipt["build_log"] = redactAppRuntimeLogs(attempt.BuildLog, configs)
 	receipt["error_message"] = redactAppRuntimeLogs(attempt.ErrorMessage, configs)
+	if attempt.Status == model.AppStatusFailed {
+		receipt["error_message"] = redactAppRuntimeLogs(deliveryFailureSummary(attempt.ErrorMessage, attempt.BuildLog), configs)
+		if output := archivedStartupOutput(attempt.BuildLog); output != "" {
+			receipt["runtime_logs"] = redactAppRuntimeLogs(output, configs)
+		}
+	}
 	if h.caproverClient == nil {
 		return
 	}
@@ -163,12 +177,16 @@ func (h *Handler) addDeliveryLogs(ctx context.Context, attempt model.AppDeployme
 }
 
 func appPublishReceipt(version model.AppDeploymentVersion) gin.H {
+	failure := version.ErrorMessage
+	if version.Status == model.AppStatusFailed {
+		failure = deliveryFailureSummary(failure, version.BuildLog)
+	}
 	receipt := gin.H{
 		"status": version.Status, "version": version.ReceiptVersion(), "published_version": version.Version,
 		"attempt_id": version.ID, "request_id": version.RequestID, "is_active": version.IsActive,
 		"app_tar_sha256": version.AppTarSHA256, "skill_zip_sha256": version.SkillZipSHA256,
 		"delivery_plan_sha256": version.DeliveryPlanSHA256,
-		"error_message":        version.ErrorMessage, "build_log": version.BuildLog, "retry_safe": false,
+		"error_message":        failure, "build_log": version.BuildLog, "retry_safe": false,
 		"created_at":          version.CreatedAt,
 		"image":               version.DeployedImageName,
 		"delivery_step":       version.DeliveryStep,

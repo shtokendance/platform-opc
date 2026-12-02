@@ -15,7 +15,7 @@ import (
 	"weknora-tokendance/pkg/model"
 )
 
-func describeSwarmMounts(snapshot deploy.SwarmStorage, slug string, mounts []model.AppStorageMount) []model.AppStorageMountDetail {
+func describeSwarmMounts(snapshot deploy.SwarmStorage, slug string, mounts []model.AppStorageMount, appStatus string) []model.AppStorageMountDetail {
 	attached := make(map[string]deploy.SwarmMount)
 	running := false
 	for _, service := range snapshot.Services {
@@ -38,6 +38,12 @@ func describeSwarmMounts(snapshot deploy.SwarmStorage, slug string, mounts []mod
 			if (m.HostPath == "" && live.Type == "volume" && live.Source == m.VolumeName) ||
 				(live.Type == "bind" && live.Source == m.HostPath) {
 				detail.Status = "pending"
+				switch appStatus {
+				case model.AppStatusFailed, model.AppStatusCancelled, model.AppStatusRunning, "unhealthy":
+					if !running {
+						detail.Status = "stopped"
+					}
+				}
 				sz, present := sizes[live.Source]
 				if running && (live.Type == "bind" || present) {
 					detail.Status = "mounted"
@@ -77,7 +83,7 @@ func (h *Handler) verifyAllocatedVolumes(ctx context.Context, slug string, mount
 	if err != nil {
 		return fmt.Errorf("verify Swarm application mounts: %w", err)
 	}
-	for _, detail := range describeSwarmMounts(snapshot, slug, allocated) {
+	for _, detail := range describeSwarmMounts(snapshot, slug, allocated, "") {
 		if detail.Status != "mounted" || snapshot.Disk.Nodes[0].NodeID != detail.StorageNodeID {
 			return fmt.Errorf("Swarm did not mount the assigned volume at %s", detail.ContainerPath)
 		}
@@ -91,11 +97,10 @@ func (h *Handler) verifyRunningBinds(ctx context.Context, slug string, mounts []
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
 	for {
-		tasks, err := h.caproverClient.RunningApplicationBinds(ctx, slug)
-		if err != nil {
-			return fmt.Errorf("verify active container storage: %w", err)
-		}
-		if len(tasks) == 1 && !slices.ContainsFunc(mounts, func(mount model.AppStorageMount) bool {
+		probeCtx, stopProbe := context.WithTimeout(ctx, 8*time.Second)
+		tasks, err := h.caproverClient.RunningApplicationBinds(probeCtx, slug)
+		stopProbe()
+		if err == nil && len(tasks) == 1 && !slices.ContainsFunc(mounts, func(mount model.AppStorageMount) bool {
 			return tasks[0].NodeID != mount.StorageNodeID || !slices.ContainsFunc(tasks[0].Mounts, func(actual deploy.SwarmMount) bool {
 				return actual.Source == mount.HostPath && actual.Target == mount.ContainerPath
 			})
@@ -104,7 +109,10 @@ func (h *Handler) verifyRunningBinds(ctx context.Context, slug string, mounts []
 		}
 		select {
 		case <-ctx.Done():
-			return fmt.Errorf("the active application container did not mount its assigned storage paths: %w", ctx.Err())
+			if err != nil {
+				return fmt.Errorf("无法查询容器挂载状态：%w", err)
+			}
+			return fmt.Errorf("容器未挂载分配的存储路径：%w", ctx.Err())
 		case <-ticker.C:
 		}
 	}
@@ -187,7 +195,7 @@ func (h *Handler) adminGetSwarmStorage(c *gin.Context) {
 		if len(mounts) == 0 && object == nil {
 			continue
 		}
-		details := describeSwarmMounts(snapshot, app.Slug, mounts)
+		details := describeSwarmMounts(snapshot, app.Slug, mounts, app.Status)
 		storage := model.AppStorageOverview{ObjectStorage: object, AppSlug: app.Slug, AppName: app.Name, AppStatus: app.Status, Mounts: details, MountsCount: len(details)}
 		for _, item := range details {
 			if item.Status == "mounted" {

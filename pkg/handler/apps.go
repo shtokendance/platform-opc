@@ -637,7 +637,9 @@ func (h *Handler) PublishApp(c *gin.Context) {
 		var activeVersion *model.AppDeploymentVersion
 		if app, err := h.storage.GetAppBySlug(ctx, slug); err == nil {
 			currentVersion = app.CurrentVersion
-			previousConfig = app.AppConfigJSON
+			if currentVersion > 0 {
+				previousConfig = app.AppConfigJSON
+			}
 			if active, err := h.storage.GetActiveAppVersion(ctx, slug); err == nil {
 				activeVersion = active
 				currentVersion = active.Version
@@ -1461,6 +1463,9 @@ func (h *Handler) GetAppLogs(c *gin.Context) {
 		}
 		if app.CurrentVersion == 0 {
 			view["runtime_source"] = "pending"
+			if attempt.Status == model.AppStatusFailed {
+				view["runtime_source"] = "failed_attempt"
+			}
 			c.JSON(http.StatusOK, view)
 			return
 		}
@@ -1933,20 +1938,49 @@ func (h *Handler) RecheckAppHealth(c *gin.Context) {
 		return
 	}
 
-	si := h.getStorageInspector()
-	containerID, cErr := si.FindAppContainerID(ctx, slug)
-	containerRunning := cErr == nil && containerID != ""
-
 	active, activeErr := h.storage.GetActiveAppVersion(ctx, slug)
 	if activeErr != nil && !errors.Is(activeErr, gorm.ErrRecordNotFound) {
 		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "active application version cannot be read"})
 		return
 	}
-	if active != nil && active.DeliveryRevision != uuid.Nil {
+
+	var containerID, runtimeDetail string
+	var containerRunning bool
+	if h.usesRemoteStorage() {
+		var image string
+		if active != nil {
+			image = active.DeployedImageName
+		}
+		running, detail, observed := h.caproverClient.ObserveAppRuntime(ctx, slug, image)
+		if !observed {
+			writeErrorEnvelope(c, http.StatusServiceUnavailable, "APP_RUNTIME_UNAVAILABLE", "暂时无法读取 Swarm 运行状态，请稍后重试")
+			return
+		}
+		containerRunning, runtimeDetail = running, detail
+	} else {
+		containerID, _ = h.getStorageInspector().FindAppContainerID(ctx, slug)
+		containerRunning = containerID != ""
+	}
+
+	var latest model.AppDeploymentVersion
+	attemptErr := h.storage.DeployDB().WithContext(ctx).Where("app_slug = ?", slug).
+		Order("created_at DESC, id DESC").First(&latest).Error
+	if attemptErr != nil && !errors.Is(attemptErr, gorm.ErrRecordNotFound) {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "latest deployment attempt cannot be read"})
+		return
+	}
+	if (active != nil && active.DeliveryRevision != uuid.Nil) || (active == nil && latest.DeliveryRevision != uuid.Nil) {
+		message := "已检查容器运行状态。业务验收以交付会话为准。"
+		if !containerRunning {
+			message = "应用容器当前未运行"
+			if latest.Status == model.AppStatusFailed && latest.ErrorMessage != "" {
+				message = deliveryFailureSummary(latest.ErrorMessage, latest.BuildLog)
+			}
+		}
 		c.JSON(http.StatusOK, gin.H{
 			"ok": containerRunning, "status": app.Status, "app_url": app.AppURL,
 			"container_id": containerID, "container_running": containerRunning,
-			"message": "已检查运行容器。业务验收由应用交付会话中的 AI 提交。",
+			"message": message, "runtime_detail": runtimeDetail,
 		})
 		return
 	}
@@ -2003,6 +2037,11 @@ func (h *Handler) RecheckAppHealth(c *gin.Context) {
 		newStatus = "unhealthy"
 	}
 
+	if !containerRunning && app.ErrorMessage != "" {
+		httpMsg = app.ErrorMessage
+	} else if !containerRunning && runtimeDetail != "" {
+		httpMsg = runtimeDetail
+	}
 	_ = h.storage.UpdateAppStatus(ctx, slug, newStatus, app.BuildLog, httpMsg, app.CatalogSkillID, app.SkillSynced)
 
 	healthy := newStatus == model.AppStatusRunning

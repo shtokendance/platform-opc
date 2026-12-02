@@ -317,7 +317,7 @@ func (h *Handler) GetAppStorageDetails(c *gin.Context) {
 		var snapshot deploy.SwarmStorage
 		snapshot, inspectErr = h.caproverClient.ApplicationStorage(ctx)
 		if inspectErr == nil {
-			mountDetails = describeSwarmMounts(snapshot, slug, mounts)
+			mountDetails = describeSwarmMounts(snapshot, slug, mounts, app.Status)
 			h.enrichSwarmMountStats(ctx, mountDetails)
 		}
 	} else {

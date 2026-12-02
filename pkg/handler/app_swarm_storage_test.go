@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
@@ -87,9 +88,17 @@ func TestConfiguredVolumeUsesActualSwarmMount(t *testing.T) {
 	if err := json.Unmarshal([]byte(fmt.Sprintf(`{"services":[{"name":"example","running_tasks":1,"mounts":[{"type":"volume","source":"mismatch","target":"/app/data"}]}],"volumes":[{"name":%q,"size_bytes":512}]}`, assignedName)), &snapshot); err != nil {
 		t.Fatal(err)
 	}
-	details := describeSwarmMounts(snapshot, "example", previous)
+	details := describeSwarmMounts(snapshot, "example", previous, model.AppStatusRunning)
 	if details[0].Status != "mismatch" {
 		t.Fatalf("unexpected state: %+v", details)
+	}
+	snapshot.Services[0].Mounts[0].Source = assignedName
+	snapshot.Services[0].RunningTasks = 0
+	if got := describeSwarmMounts(snapshot, "example", previous, model.AppStatusFailed)[0].Status; got != "stopped" {
+		t.Fatalf("stopped application should not show pending: %s", got)
+	}
+	if got := describeSwarmMounts(snapshot, "example", previous, model.AppStatusBuilding)[0].Status; got != "pending" {
+		t.Fatalf("active deployment should still show pending: %s", got)
 	}
 }
 
@@ -170,5 +179,35 @@ func TestAdminGetSwarmStorageExposesDeployVolumeRoots(t *testing.T) {
 	}
 	if first == nil || !first.IsDefault || second == nil || second.IsDefault || !second.Enabled {
 		t.Fatalf("expected /data-vdc default and /data-ssd enabled non-default, got first=%+v second=%+v", first, second)
+	}
+}
+
+func TestVerifyRunningBindsRetriesTransientDeployFailure(t *testing.T) {
+	const node = "012345678901234567890abcd"
+	const hostPath = "/data-vdc/example/uploads"
+	const target = "/app/uploads"
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v2/login":
+			fmt.Fprint(w, `{"status":100,"data":{"token":"fixture"}}`)
+		case "/api/v2/user/system/application-storage/paths/example":
+			if calls.Add(1) == 1 {
+				http.Error(w, "temporary storage probe failure", http.StatusServiceUnavailable)
+				return
+			}
+			fmt.Fprintf(w, `{"status":100,"data":[{"node_id":%q,"mounts":[{"source":%q,"target":%q}]}]}`, node, hostPath, target)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	h := &Handler{caproverClient: deploy.NewCapRoverClient(srv.URL, "fixture", "apps.example.test")}
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	if err := h.verifyRunningBinds(ctx, "example", []model.AppStorageMount{
+		{StorageNodeID: node, HostPath: hostPath, ContainerPath: target},
+	}); err != nil || calls.Load() != 2 {
+		t.Fatalf("temporary failure should be retried before failing mount verification: %v, %d calls", err, calls.Load())
 	}
 }
