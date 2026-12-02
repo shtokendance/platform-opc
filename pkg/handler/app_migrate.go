@@ -20,6 +20,7 @@ import (
 	"weknora-tokendance/pkg/model"
 
 	"github.com/gin-gonic/gin"
+	"github.com/google/uuid"
 	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
@@ -110,29 +111,6 @@ func extractDockerfileFromTar(rawBytes []byte) string {
 		}
 	}
 	return ""
-}
-
-func sanitizeDatabaseNameForSlug(slug string, custom string) string {
-	raw := strings.TrimSpace(custom)
-	if raw == "" {
-		raw = "app_" + strings.ReplaceAll(strings.ToLower(strings.TrimSpace(slug)), "-", "_")
-	}
-	var b strings.Builder
-	for i, ch := range raw {
-		if (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || ch == '_' || (i > 0 && ch >= '0' && ch <= '9') {
-			b.WriteRune(ch)
-		} else {
-			b.WriteRune('_')
-		}
-	}
-	out := b.String()
-	if out == "" {
-		out = "app_default"
-	}
-	if len(out) > 60 {
-		out = out[:60]
-	}
-	return out
 }
 
 func quoteIdent(ident string) string {
@@ -257,7 +235,7 @@ func (h *Handler) MigrateAppData(c *gin.Context) {
 	}
 	if matched == nil {
 		for i := range resources {
-			if strings.EqualFold(resources[i].Type, targetType) && !strings.HasPrefix(strings.ToLower(resources[i].ID), "db-") && resources[i].IsDefault {
+			if strings.EqualFold(resources[i].Type, targetType) && resources[i].SourceResourceID == "" && !strings.HasPrefix(strings.ToLower(resources[i].ID), "db-") && resources[i].IsDefault {
 				matched = &resources[i]
 				break
 			}
@@ -265,7 +243,7 @@ func (h *Handler) MigrateAppData(c *gin.Context) {
 	}
 	if matched == nil {
 		for i := range resources {
-			if strings.EqualFold(resources[i].Type, targetType) && !strings.HasPrefix(strings.ToLower(resources[i].ID), "db-") {
+			if strings.EqualFold(resources[i].Type, targetType) && resources[i].SourceResourceID == "" && !strings.HasPrefix(strings.ToLower(resources[i].ID), "db-") {
 				matched = &resources[i]
 				break
 			}
@@ -282,7 +260,7 @@ func (h *Handler) MigrateAppData(c *gin.Context) {
 	// 如果请求的是 mysql/sqlserver 但服务端目前只有 postgres 资源，且用户未强行锁定 resource_id，可回退到默认 postgres
 	if matched == nil && targetType != "redis" {
 		for i := range resources {
-			if strings.EqualFold(resources[i].Type, "postgres") && !strings.HasPrefix(strings.ToLower(resources[i].ID), "db-") && resources[i].IsDefault {
+			if strings.EqualFold(resources[i].Type, "postgres") && resources[i].SourceResourceID == "" && !strings.HasPrefix(strings.ToLower(resources[i].ID), "db-") && resources[i].IsDefault {
 				matched = &resources[i]
 				targetType = "postgres"
 				break
@@ -290,7 +268,7 @@ func (h *Handler) MigrateAppData(c *gin.Context) {
 		}
 		if matched == nil {
 			for i := range resources {
-				if strings.EqualFold(resources[i].Type, "postgres") && !strings.HasPrefix(strings.ToLower(resources[i].ID), "db-") {
+				if strings.EqualFold(resources[i].Type, "postgres") && resources[i].SourceResourceID == "" && !strings.HasPrefix(strings.ToLower(resources[i].ID), "db-") {
 					matched = &resources[i]
 					targetType = "postgres"
 					break
@@ -311,24 +289,71 @@ func (h *Handler) MigrateAppData(c *gin.Context) {
 	}
 
 	// 处理关系型数据库（Postgres / MySQL -> 服务端数据库）结构与数据迁移
-	dbName := sanitizeDatabaseNameForSlug(slug, req.DatabaseName)
-	managedTarget := matched != nil && matched.SourceResourceID != ""
-	if managedTarget {
-		if targetType != "postgres" || (req.DatabaseName != "" && req.DatabaseName != matched.DatabaseName) {
-			c.JSON(http.StatusBadRequest, gin.H{"code": -1, "message": "请选择该应用已分配的 PostgreSQL 库名"})
+	dbName := applicationPostgresName(slug)
+	if !h.tryLockDeploySlug(slug) {
+		writeErrorEnvelope(c, http.StatusConflict, "APP_BUSY", "应用正在执行部署或管理操作")
+		return
+	}
+	defer h.unlockDeploySlug(slug)
+	if !h.allowAppChange(c, slug) {
+		return
+	}
+	app, appErr := h.storage.GetAppBySlug(ctx, slug)
+	if appErr != nil || app.ID == uuid.Nil {
+		writeErrorEnvelope(c, http.StatusConflict, "APP_POSTGRES_REQUIRED", "请先创建应用草稿并分配专属 PostgreSQL")
+		return
+	}
+	if targetType != "postgres" && targetType != "postgresql" && targetType != "mysql" && targetType != "sqlserver" {
+		writeErrorEnvelope(c, http.StatusBadRequest, "APP_POSTGRES_INVALID", "请选择平台 PostgreSQL 作为关系型数据迁移目标")
+		return
+	}
+	if matched == nil || (req.TargetResourceID != "" && req.TargetResourceID != matched.ID) || !matched.Enabled {
+		writeErrorEnvelope(c, http.StatusBadRequest, "APP_POSTGRES_INVALID", "请选择该应用可用的平台 PostgreSQL 资源")
+		return
+	}
+	resource := *matched
+	var err error
+	if matched.SourceResourceID != "" {
+		if matched.ApplicationID != app.ID.String() || !isDedicatedDeliveryResource(slug, matched.ID) {
+			writeErrorEnvelope(c, http.StatusForbidden, "APP_POSTGRES_FORBIDDEN", "目标数据库不属于该应用")
 			return
 		}
 		dbName = matched.DatabaseName
+	} else {
+		if !applicationPostgresTemplate(*matched) || !h.isEnterpriseResourceAllowed(slug, matched.ID) {
+			writeErrorEnvelope(c, http.StatusForbidden, "APP_POSTGRES_FORBIDDEN", "请选择该应用可用的平台 PostgreSQL 默认资源")
+			return
+		}
+		if req.DatabaseName != "" && req.DatabaseName != dbName {
+			writeErrorEnvelope(c, http.StatusBadRequest, "APP_POSTGRES_INVALID", "目标库名必须是该应用的专属库名")
+			return
+		}
+		resource, err = h.registerApplicationPostgres(ctx, *app, *matched)
+		if err != nil {
+			writeErrorEnvelope(c, http.StatusConflict, "APP_POSTGRES_CHANGED", err.Error())
+			return
+		}
 	}
-	targetDB, connEnv, resourceID, err := h.openTargetAppDatabase(ctx, slug, dbName, matched)
-	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"code": -1, "message": fmt.Sprintf("连接或创建服务端目标数据库失败: %v", err)})
+	if req.DatabaseName != "" && req.DatabaseName != dbName {
+		writeErrorEnvelope(c, http.StatusBadRequest, "APP_POSTGRES_INVALID", "目标库名必须是该应用的专属库名")
 		return
 	}
-	if h.storage == nil || targetDB != h.storage.DeployDB() {
-		if sqlDB, dbErr := targetDB.DB(); dbErr == nil {
-			defer sqlDB.Close()
-		}
+	if resource.DatabaseName != applicationPostgresName(slug) {
+		writeErrorEnvelope(c, http.StatusConflict, "APP_POSTGRES_LEGACY", "历史专属库请先由管理员确认归属后迁移")
+		return
+	}
+	if err := h.ensureApplicationPostgres(ctx, resource); err != nil {
+		writeErrorEnvelope(c, http.StatusConflict, "APP_POSTGRES_UNAVAILABLE", err.Error())
+		return
+	}
+	targetDB, err := gorm.Open(postgres.Open(resource.EnvVars["DATABASE_URL"]), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
+	if err != nil {
+		writeErrorEnvelope(c, http.StatusBadGateway, "APP_POSTGRES_UNAVAILABLE", "无法连接应用专属 PostgreSQL")
+		return
+	}
+	connEnv, resourceID := resource.EnvVars, resource.ID
+	if sqlDB, dbErr := targetDB.DB(); dbErr == nil {
+		defer sqlDB.Close()
 	}
 
 	tablesMigrated := 0
@@ -464,22 +489,6 @@ func (h *Handler) MigrateAppData(c *gin.Context) {
 		_ = targetDB.WithContext(ctx).Exec(trimmed).Error
 	}
 
-	// 将为该应用创建的专属数据库注册/更新为专属资源，便于应用绑定与后续运维查看
-	dedicatedResID := fmt.Sprintf("db-%s", slug)
-	if matched != nil && !managedTarget {
-		dedicatedRes := *matched
-		dedicatedRes.ID = dedicatedResID
-		dedicatedRes.Name = fmt.Sprintf("%s 专属数据库 (%s)", slug, dbName)
-		dedicatedRes.IsDefault = false
-		dedicatedRes.DatabaseName = dbName
-		dedicatedRes.EnvVars = connEnv
-		dedicatedRes.Description = fmt.Sprintf("由应用 %s 数据迁移自动创建的专属服务端数据库 (%d 张表, %d 行数据)", slug, tablesMigrated, rowsMigrated)
-		dedicatedRes.Enabled = true
-		if err := h.storage.UpsertDeployResource(ctx, &dedicatedRes); err == nil {
-			resourceID = dedicatedResID
-		}
-	}
-
 	resp := MigrateAppDataResponse{
 		Slug:           slug,
 		ResourceID:     resourceID,
@@ -493,118 +502,6 @@ func (h *Handler) MigrateAppData(c *gin.Context) {
 		Message:        fmt.Sprintf("成功迁移 %d 张表、%d 条记录至服务端数据库 %s", tablesMigrated, rowsMigrated, dbName),
 	}
 	c.JSON(http.StatusOK, gin.H{"code": 0, "data": resp})
-}
-
-func (h *Handler) openTargetAppDatabase(ctx context.Context, slug, dbName string, matched *model.DeployResource) (*gorm.DB, map[string]string, string, error) {
-	if matched != nil && matched.SourceResourceID != "" {
-		if !isDedicatedDeliveryResource(slug, matched.ID) || matched.DatabaseName != dbName {
-			return nil, nil, "", fmt.Errorf("目标数据库不属于该应用")
-		}
-		if err := h.ensureApplicationPostgres(ctx, *matched); err != nil {
-			return nil, nil, "", err
-		}
-		db, err := gorm.Open(postgres.Open(matched.EnvVars["DATABASE_URL"]), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
-		if err != nil {
-			return nil, nil, "", fmt.Errorf("无法连接应用专属 PostgreSQL")
-		}
-		return db, matched.EnvVars, matched.ID, nil
-	}
-	host := ""
-	port := 5432
-	user := ""
-	pass := ""
-	adminDBName := "postgres"
-	resID := "pg-opc-server"
-
-	if matched != nil {
-		resID = matched.ID
-		host = matched.Host
-		if matched.Port > 0 {
-			port = matched.Port
-		}
-		user = matched.Username
-		pass = matched.Password
-		if matched.DatabaseName != "" {
-			adminDBName = matched.DatabaseName
-		}
-	}
-	if host == "" && h.cfg != nil && h.cfg.DeployDB.Host != "" {
-		host = h.cfg.DeployDB.Host
-		if h.cfg.DeployDB.Port > 0 {
-			port = h.cfg.DeployDB.Port
-		}
-		user = h.cfg.DeployDB.User
-		pass = h.cfg.DeployDB.Password
-		if h.cfg.DeployDB.DBName != "" {
-			adminDBName = h.cfg.DeployDB.DBName
-		}
-	}
-
-	// 单元测试场景下使用 sqlite 内存库且未配置真实 DeployDB.Host 时，直接复用内存测试库
-	if host == "" || (h.storage != nil && h.storage.DeployDB() != nil && h.storage.DeployDB().Name() == "sqlite" && (h.cfg == nil || h.cfg.DeployDB.Host == "")) {
-		env := map[string]string{
-			"DATABASE_URL": fmt.Sprintf("postgresql://opc:opc@postgres.opc.intra:5432/%s?sslmode=disable", dbName),
-			"PGHOST":       "postgres.opc.intra",
-			"PGPORT":       "5432",
-			"PGUSER":       "opc",
-			"PGPASSWORD":   "opc",
-			"PGDATABASE":   dbName,
-			"DB_HOST":      "postgres.opc.intra",
-			"DB_PORT":      "5432",
-			"DB_USER":      "opc",
-			"DB_PASSWORD":  "opc",
-			"DB_NAME":      dbName,
-		}
-		return h.storage.DeployDB(), env, resID, nil
-	}
-
-	adminDSN := fmt.Sprintf("host=%s port=%d user=%s password=%s dbname=%s sslmode=disable",
-		host, port, user, pass, adminDBName)
-	adminDB, err := gorm.Open(postgres.Open(adminDSN), &gorm.Config{
-		Logger: logger.Default.LogMode(logger.Silent),
-	})
-	if err != nil {
-		return nil, nil, resID, fmt.Errorf("connect server postgres (%s:%d): %w", host, port, err)
-	}
-	var exists int
-	_ = adminDB.WithContext(ctx).Raw("SELECT 1 FROM pg_database WHERE datname = ?", dbName).Scan(&exists).Error
-	if exists == 0 {
-		if err := adminDB.WithContext(ctx).Exec("CREATE DATABASE " + quoteIdent(dbName)).Error; err != nil {
-			if sqlDB, e := adminDB.DB(); e == nil {
-				_ = sqlDB.Close()
-			}
-			return nil, nil, resID, fmt.Errorf("create database %s: %w", dbName, err)
-		}
-	}
-	if sqlDB, e := adminDB.DB(); e == nil {
-		_ = sqlDB.Close()
-	}
-
-	targetDSN := fmt.Sprintf("host=%s port=%d user=%s password=%s dbname=%s sslmode=disable",
-		host, port, user, pass, dbName)
-	targetDB, err := gorm.Open(postgres.Open(targetDSN), &gorm.Config{
-		Logger: logger.Default.LogMode(logger.Warn),
-	})
-	if err != nil {
-		return nil, nil, resID, fmt.Errorf("connect created database %s: %w", dbName, err)
-	}
-
-	connURL := fmt.Sprintf("postgresql://%s:%s@%s:%d/%s?sslmode=disable",
-		url.PathEscape(user), url.PathEscape(pass), host, port, dbName)
-	env := map[string]string{
-		"DATABASE_URL": connURL,
-		"PGHOST":       host,
-		"PGPORT":       strconv.Itoa(port),
-		"PGUSER":       user,
-		"PGPASSWORD":   pass,
-		"PGDATABASE":   dbName,
-		"DB_HOST":      host,
-		"DB_PORT":      strconv.Itoa(port),
-		"DB_USER":      user,
-		"DB_PASSWORD":  pass,
-		"DB_NAME":      dbName,
-	}
-	return targetDB, env, resID, nil
 }
 
 func (h *Handler) migrateRedisData(ctx context.Context, slug string, matched *model.DeployResource, keys []MigratedRedisKeySpec) (*MigrateAppDataResponse, error) {

@@ -64,6 +64,7 @@
               <span v-if="activeTab === 'storage'" class="absolute -left-3 top-2 bottom-2 w-[3px] rounded-r-full bg-emerald-600 md:-left-2 lg:-left-3"></span>
               <svg class="h-5 w-5 shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.8" d="M20 13V6a2 2 0 00-2-2h-5l-2-2H6a2 2 0 00-2 2v9m16 0v5a2 2 0 01-2 2H6a2 2 0 01-2-2v-5m16 0H4"></path></svg>
               <span class="md:hidden lg:inline">存储与卷</span>
+              <span v-if="recoveryReady > 0" class="rounded-full bg-amber-100 px-2 py-0.5 text-xs text-amber-800">{{ recoveryReady }} 待复核</span>
               <span class="ml-auto md:hidden rounded-full bg-white/80 px-2 py-0.5 text-[11px] lg:inline">{{ storageData ? storageData.total_volumes : '—' }}</span>
             </button>
           </div>
@@ -451,6 +452,29 @@
       </section>
 
       <!-- Tab 4: 持久化存储与卷治理 -->
+      <section v-if="activeTab === 'storage'" class="rounded-xl border border-slate-200 bg-white p-5">
+        <div class="mb-3 flex items-center justify-between">
+          <h3 class="text-sm font-semibold">应用资源回收</h3>
+          <button type="button" @click="loadResourceRecovery()" class="rounded border px-2.5 py-1 text-xs">刷新</button>
+        </div>
+        <p v-if="recoveryError" class="text-sm text-red-700">{{ recoveryError }}</p>
+        <p v-else-if="recoveryRecords.length === 0" class="text-sm text-slate-500">暂无资源</p>
+        <div v-for="item in recoveryRecords" :key="item.id" class="flex flex-wrap items-center justify-between gap-3 border-t py-3 text-sm">
+          <div>
+            <div class="font-medium">{{ item.original_name }} <span class="text-slate-500">· {{ item.app_slug }}</span></div>
+            <div v-if="item.recovery_name && item.state === 'quarantined'" class="break-all text-xs text-slate-500">{{ item.recovery_name }}</div>
+            <div class="text-xs text-slate-500">{{ recoveryStatus(item) }}<span v-if="item.state === 'quarantined' && item.available_at"> · {{ new Date(item.available_at).toLocaleString() }}</span></div>
+          </div>
+          <div class="flex gap-2">
+            <template v-if="['postgres', 'local_directory'].includes(item.kind) || (item.kind === 'volume' && volumeRecycleSupported)">
+              <button v-if="item.state === 'retained' || item.state === 'pending'" type="button" :disabled="recoveryBusy" @click="actOnResourceRecovery(item, 'recycle')" class="rounded border px-2.5 py-1 text-xs">{{ item.state === 'pending' ? '重试隔离' : '移入回收站' }}</button>
+              <button v-if="item.state === 'quarantined'" type="button" :disabled="recoveryBusy" @click="actOnResourceRecovery(item, 'restore')" class="rounded border px-2.5 py-1 text-xs">{{ item.kind === 'postgres' ? '恢复原库名' : '撤销回收' }}</button>
+              <button v-if="recoveryIsReady(item)" type="button" :disabled="recoveryBusy" @click="actOnResourceRecovery(item, 'purge')" class="rounded border border-red-200 px-2.5 py-1 text-xs text-red-700">永久清除</button>
+            </template>
+          </div>
+        </div>
+      </section>
+
       <section v-if="activeTab === 'storage'" class="space-y-6">
         <div class="bg-white rounded-xl p-5 border border-slate-200 space-y-3">
           <div class="flex flex-wrap items-center justify-between gap-4">
@@ -1153,6 +1177,13 @@
           templates: [],
           storageData: null,
           storageError: '',
+          recoveryRecords: [],
+          recoveryReady: 0,
+          volumeRecycleSupported: true,
+          recoveryError: '',
+          recoveryBusy: false,
+          recoveryTimer: null,
+          recoveryNotified: new Set(),
           appModal: {
             open: false,
             form: {}
@@ -1228,8 +1259,10 @@
         window.addEventListener('resize', this.handleViewportChange);
         document.addEventListener('keydown', this.handleGlobalKeydown);
         this.refreshAll();
+        this.recoveryTimer = setInterval(() => this.loadResourceRecovery(), 60000);
       },
       beforeUnmount() {
+        clearInterval(this.recoveryTimer);
         window.removeEventListener('hashchange', this.handleHashChange);
         window.removeEventListener('resize', this.handleViewportChange);
         document.removeEventListener('keydown', this.handleGlobalKeydown);
@@ -1290,10 +1323,67 @@
             this.resources = resList.resources || resList.data || [];
             this.templates = tplList.templates || tplList.data || [];
             this.loadStorageData();
+            this.loadResourceRecovery();
           } catch (e) {
             this.showToast('加载数据失败: ' + e.message, 'error');
           } finally {
             this.loading = false;
+          }
+        },
+        recoveryIsReady(item) {
+          return item.state === 'quarantined' && item.available_at && new Date(item.available_at).getTime() <= Date.now();
+        },
+        recoveryStatus(item) {
+          if (item.kind === 'legacy_database' || item.kind === 'managed_bucket' || item.kind === 'storage_manual') return '已保留，需人工核对';
+          if (item.kind === 'volume' && !this.volumeRecycleSupported) return '需在所在 Swarm 节点处理';
+          if (item.state === 'pending') return '等待隔离';
+          if (item.state === 'retained') return '已保留';
+          return this.recoveryIsReady(item) ? '保留期已满，待复核' : '保留期内';
+        },
+        async loadResourceRecovery() {
+          try {
+            const response = await fetch('/admin/api/deploy/resource-recovery');
+            const data = await response.json();
+            if (!response.ok) throw new Error(data.error?.message || '无法读取回收记录');
+            this.recoveryError = '';
+            this.recoveryReady = data.ready_count || 0;
+            this.volumeRecycleSupported = data.volume_recycle_supported !== false;
+            this.recoveryRecords = data.resources || [];
+            const due = this.recoveryRecords.filter(item => this.recoveryIsReady(item) && !this.recoveryNotified.has(item.id));
+            if (due.length > 0) {
+              due.forEach(item => this.recoveryNotified.add(item.id));
+              const label = due.length === 1 ? due[0].original_name : due.length + ' 项应用资源';
+              this.showToast(label + '已到保留期，请前往「存储与卷」复核');
+            }
+          } catch (e) {
+            this.recoveryError = e.message;
+          }
+        },
+        async actOnResourceRecovery(item, action) {
+          const name = item.recovery_name || item.original_name;
+          let answer = '';
+          if (action === 'recycle') {
+            if (!confirm(`将「${item.original_name}」移入回收站？`)) return;
+          } else {
+            const message = action === 'purge' ? '请先核对依赖和备份，永久清除后无法撤销' : '确认恢复资源';
+            answer = prompt(`${message}。请输入资源名称 ${name}`);
+            if (answer !== name) return;
+          }
+          this.recoveryBusy = true;
+          try {
+            const res = await fetch('/admin/api/deploy/resource-recovery/' + encodeURIComponent(item.id), {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ action, confirm: answer })
+            });
+            const data = await res.json();
+            if (!res.ok) throw new Error(data.error?.message || data.message || '回收操作失败');
+            this.showToast('资源状态已更新');
+            await this.loadResourceRecovery();
+          } catch (e) {
+            this.showToast(e.message, 'error');
+          } finally {
+            this.recoveryBusy = false;
           }
         },
         async loadStorageData() {
@@ -1445,14 +1535,16 @@
         async deleteApp(app) {
           const confirmMsg = `【高危操作确认】\n确定彻底删除应用「${app.name}」(${app.slug}) 吗？\n\n执行后系统将级联完成以下操作：\n1. 下线并注销 CapRover 容器与域名路由\n2. 清除 MinIO 对象存储中的所有版本构建包与技能包 (opc-apps/apps/${app.slug}/)\n3. 清除数据库中的应用元数据与全部版本记录\n\n此操作不可撤销，是否继续？`;
           if (!confirm(confirmMsg)) return;
-          const purgeVolumes = confirm(`是否同时删除该应用的本地持久化数据（包括应用目录和 Docker 卷）？\n\n点击【确定】：永久删除本地存储数据\n点击【取消】：保留本地存储数据`);
+          const recycleVolumes = confirm('是否将专属持久化存储移入回收站？点击「取消」将保留存储。');
           app.isDeleting = true;
           try {
-            const url = `/admin/api/deploy/apps/${encodeURIComponent(app.slug)}${purgeVolumes ? '?purge_volumes=true' : ''}`;
+            const query = new URLSearchParams({ volume_action: recycleVolumes ? 'recycle' : 'retain', database_action: 'retain' });
+            if (app.id) query.set('app_id', app.id);
+            const url = `/admin/api/deploy/apps/${encodeURIComponent(app.slug)}?${query}`;
             const res = await fetch(url, { method: 'DELETE' });
             const resp = await res.json().catch(() => ({}));
             if (res.status === 404 || resp.code === 0) {
-              this.showToast(`应用「${app.name}」及其容器与制品已彻底删除`);
+              this.showToast(resp.recovery_warnings?.join("；") || `应用「${app.name}」已删除`, resp.recovery_warnings?.length ? "error" : "success");
               this.apps = this.apps.filter(a => a.slug !== app.slug);
             } else {
               throw new Error(resp.error?.message || resp.message || '删除失败');

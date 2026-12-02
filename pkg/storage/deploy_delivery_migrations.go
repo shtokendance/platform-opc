@@ -56,6 +56,9 @@ func migrateDeployDeliverySchema(db *gorm.DB) error {
 			{"000006_app_slug_reservations", func() error {
 				return tx.AutoMigrate(&model.DeployedApp{})
 			}},
+			{"000007_app_resource_recovery", func() error {
+				return tx.AutoMigrate(&model.AppResourceRecovery{})
+			}},
 		}
 		for _, step := range steps {
 			var count int64

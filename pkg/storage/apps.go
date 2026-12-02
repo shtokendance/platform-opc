@@ -35,6 +35,14 @@ func (s *Storage) BootstrapDeployDB(ctx context.Context, seedResources []config.
 		var legacyApps []model.DeployedApp
 		if err := s.db.WithContext(ctx).Find(&legacyApps).Error; err == nil {
 			for _, app := range legacyApps {
+				var recoveryCount int64
+				if err := deployDB.WithContext(ctx).Model(&model.AppResourceRecovery{}).
+					Where("application_id = ?", app.ID).Count(&recoveryCount).Error; err != nil {
+					return err
+				}
+				if recoveryCount != 0 {
+					continue
+				}
 				var count int64
 				if err := deployDB.WithContext(ctx).Model(&model.DeployedApp{}).Where("slug = ?", app.Slug).Count(&count).Error; err == nil && count == 0 {
 					copyApp := app
@@ -385,6 +393,24 @@ func (s *Storage) ReserveAppSlug(ctx context.Context, app *model.DeployedApp, no
 }
 
 func deleteAppDraft(tx *gorm.DB, app *model.DeployedApp) error {
+	if tx.Migrator().HasTable(&model.AppResourceRecovery{}) {
+		var allocations []model.DeployResource
+		if err := tx.Where("application_id = ? AND source_resource_id <> '' AND type IN ?", app.ID.String(), []string{"postgres", "postgresql"}).Find(&allocations).Error; err != nil {
+			return err
+		}
+		for _, allocation := range allocations {
+			id := uuid.New()
+			record := model.AppResourceRecovery{
+				ID: id, ApplicationID: app.ID, AppSlug: app.Slug, AppName: app.Name, RequestedBy: app.CreatedBy,
+				Kind: "postgres", Target: allocation.ID, ResourceID: allocation.ID, SourceID: allocation.SourceResourceID,
+				OriginalName: allocation.DatabaseName, RecoveryName: "opc_recycle_" + strings.ReplaceAll(id.String(), "-", ""),
+				Host: allocation.Host, Port: uint16(allocation.Port), State: "retained",
+			}
+			if err := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&record).Error; err != nil {
+				return err
+			}
+		}
+	}
 	result := tx.Where("id = ? AND status = ?", app.ID, model.AppStatusDraft).Delete(&model.DeployedApp{})
 	if result.Error != nil {
 		return result.Error
@@ -587,33 +613,46 @@ func (s *Storage) UpdateAppMetadata(ctx context.Context, slug string, updates ma
 }
 
 // DeleteAppBySlug 删除应用记录并级联清理其所有的历史版本记录
-func (s *Storage) DeleteAppBySlug(ctx context.Context, slug string) error {
-	db := s.DeployDB()
-	_ = db.AutoMigrate(&model.DeployedApp{}, &model.AppDeploymentVersion{}, &model.AppAdmin{})
-
-	return db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		if tx.Migrator().HasColumn(&model.DeployResource{}, "application_id") {
-			var app model.DeployedApp
-			if err := tx.Select("id").Where("slug = ?", slug).First(&app).Error; err != nil {
+func (s *Storage) DeleteAppBySlug(ctx context.Context, slug string, appID uuid.UUID) error {
+	db := s.DeployDB().WithContext(ctx)
+	return db.Transaction(func(tx *gorm.DB) error {
+		var app model.DeployedApp
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
+			Select("id").First(&app, "slug = ? AND id = ?", slug, appID).Error; err != nil {
+			return err
+		}
+		if err := tx.Where("(application_id = ? AND source_resource_id <> '') OR id = ?", app.ID.String(), "db-"+slug).
+			Delete(&model.DeployResource{}).Error; err != nil {
+			return err
+		}
+		if tx.Migrator().HasTable(&model.AppAdmin{}) {
+			if err := tx.Where("app_slug = ?", slug).Delete(&model.AppAdmin{}).Error; err != nil {
 				return err
 			}
-			if err := tx.Where("application_id = ? AND source_resource_id <> ''", app.ID.String()).Delete(&model.DeployResource{}).Error; err != nil {
+		}
+		if err := tx.Where("app_slug = ?", slug).Delete(&model.AppDeploymentVersion{}).Error; err != nil {
+			return err
+		}
+		if tx.Migrator().HasTable(&model.AppVolumeBackup{}) {
+			if err := tx.Model(&model.AppVolumeBackup{}).Where("app_slug = ? AND deleted_at IS NULL", slug).
+				Update("app_deleted", true).Error; err != nil {
 				return err
 			}
 		}
-		_ = tx.Where("app_slug = ?", slug).Delete(&model.AppAdmin{}).Error
-		// 1. 删除历史版本表 app_deployment_versions
-		_ = tx.Where("app_slug = ?", slug).Delete(&model.AppDeploymentVersion{}).Error
-
-		// 2. 删除已部署主表 deployed_apps
-		res := tx.Where("slug = ?", slug).Delete(&model.DeployedApp{})
-		if res.Error != nil {
-			return res.Error
+		if s.db != nil && s.deployDB != nil && s.db != s.deployDB {
+			var count int64
+			if err := tx.Model(&model.AppResourceRecovery{}).Where("application_id = ?", app.ID).Count(&count).Error; err != nil {
+				return err
+			}
+			if count == 0 {
+				deleted := model.AppResourceRecovery{ID: uuid.New(), ApplicationID: app.ID, AppSlug: slug,
+					Kind: "application", Target: slug, OriginalName: slug, State: "purged"}
+				if err := tx.Create(&deleted).Error; err != nil {
+					return err
+				}
+			}
 		}
-		if res.RowsAffected == 0 {
-			return gorm.ErrRecordNotFound
-		}
-		return nil
+		return tx.Delete(&app).Error
 	})
 }
 

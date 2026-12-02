@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"mime/multipart"
 	"net"
@@ -281,7 +282,7 @@ func TestHandler_DockerfileTemplatesAndAutoLearn(t *testing.T) {
 }
 
 func TestHandler_MigrateAppDataAndAdminCRUD(t *testing.T) {
-	_, r := setupTestAppHandler(t)
+	h, r := setupTestAppHandler(t)
 
 	// 0. SQLite must NOT be migrated/converted to server PostgreSQL (uses persistent volume instead)
 	sqliteReq := MigrateAppDataRequest{
@@ -321,21 +322,12 @@ func TestHandler_MigrateAppDataAndAdminCRUD(t *testing.T) {
 	w := httptest.NewRecorder()
 	r.ServeHTTP(w, req)
 
-	if w.Code != http.StatusOK {
-		t.Fatalf("expected 200, got %d: %s", w.Code, w.Body.String())
+	if w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), "APP_POSTGRES_REQUIRED") {
+		t.Fatalf("expected migration to require a reserved application, got %d: %s", w.Code, w.Body.String())
 	}
-	var migResp struct {
-		Code int                    `json:"code"`
-		Data MigrateAppDataResponse `json:"data"`
-	}
-	if err := json.Unmarshal(w.Body.Bytes(), &migResp); err != nil {
-		t.Fatalf("unmarshal migrate resp: %v", err)
-	}
-	if migResp.Data.TablesMigrated != 1 || migResp.Data.RowsMigrated != 2 || migResp.Data.DatabaseName != "app_crm_portal" {
-		t.Fatalf("unexpected migrate result: %+v", migResp.Data)
-	}
-	if migResp.Data.EnvVars["PGDATABASE"] != "app_crm_portal" {
-		t.Fatalf("expected PGDATABASE=app_crm_portal, got %+v", migResp.Data.EnvVars)
+	existing := model.DeployResource{ID: "db-crm-portal", Name: "Legacy PostgreSQL", Type: "postgres", DatabaseName: "app_crm_portal", Enabled: true}
+	if err := h.storage.UpsertDeployResource(t.Context(), &existing); err != nil {
+		t.Fatal(err)
 	}
 
 	// 2. Admin CRUD for resources
@@ -763,14 +755,13 @@ func TestDeleteApplicationLocalStorage(t *testing.T) {
 	const node = "012345678901234567890abcd"
 	const root = "/data-vdc"
 	for _, tc := range []struct {
-		name       string
-		purge      bool
-		removeCode int
-		wantStatus int
+		name  string
+		query string
+		state string
 	}{
-		{"retain", false, 100, http.StatusOK},
-		{"remove", true, 100, http.StatusOK},
-		{"busy", true, 1100, http.StatusBadGateway},
+		{"retain", "", recoveryRetained},
+		{"recycle", "?volume_action=recycle", recoveryQuarantined},
+		{"legacy purge flag", "?purge_volumes=true", recoveryQuarantined},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h, r := setupTestAppHandler(t)
@@ -797,27 +788,18 @@ func TestDeleteApplicationLocalStorage(t *testing.T) {
 					fmt.Fprint(w, `{"status":100}`)
 				case "/api/v2/user/system/application-storage/paths/":
 					calls <- "storage"
-					var request map[string]string
-					if err := json.NewDecoder(req.Body).Decode(&request); err != nil || req.Method != http.MethodDelete ||
-						request["root"] != root || request["node_id"] != node || request["directory"] != folder ||
-						req.Header.Get("x-captain-auth") != "fixture" {
-						t.Errorf("invalid storage removal request: %s %v (%v)", req.Method, request, err)
-					}
-					fmt.Fprintf(w, `{"status":%d,"description":"test storage result"}`, tc.removeCode)
+					http.NotFound(w, req)
 				default:
 					http.NotFound(w, req)
 				}
 			}))
 			defer server.Close()
 			h.SetCapRoverClient(deploy.NewCapRoverClient(server.URL, "password", "apps.example.test"))
-			url := "/api/v1/apps/" + slug
-			if tc.purge {
-				url += "?purge_volumes=true"
-			}
+			url := "/api/v1/apps/" + slug + tc.query
 			w := httptest.NewRecorder()
 			r.ServeHTTP(w, httptest.NewRequest(http.MethodDelete, url, nil))
-			if w.Code != tc.wantStatus {
-				t.Fatalf("got %d, want %d: %s", w.Code, tc.wantStatus, w.Body)
+			if w.Code != http.StatusOK {
+				t.Fatalf("got %d, want %d: %s", w.Code, http.StatusOK, w.Body)
 			}
 			close(calls)
 			var got []string
@@ -825,16 +807,53 @@ func TestDeleteApplicationLocalStorage(t *testing.T) {
 				got = append(got, call)
 			}
 			want := "service"
-			if tc.purge {
-				want += ",storage"
-			}
+
 			if strings.Join(got, ",") != want {
 				t.Fatalf("got calls %v, want %s", got, want)
 			}
 			_, err = h.storage.GetAppBySlug(ctx, slug)
-			if (err == nil) != (tc.wantStatus != http.StatusOK) {
+			if !errors.Is(err, gorm.ErrRecordNotFound) {
 				t.Fatalf("unexpected app retention: %v", err)
 			}
+			var record model.AppResourceRecovery
+			if err := h.storage.DeployDB().First(&record, "application_id = ?", id).Error; err != nil ||
+				record.State != tc.state || record.OriginalName != folder || record.NodeID != node {
+				t.Fatalf("unexpected recovery record: %+v: %v", record, err)
+			}
 		})
+	}
+}
+
+func TestDeleteRemoteSwarmNamedVolumeIsRetainedForManualReview(t *testing.T) {
+	h, router := setupTestAppHandler(t)
+	const slug = "swarm-app"
+	const volume = "opc-vol-swarm-app-data"
+	id := uuid.New()
+	app := &model.DeployedApp{ID: id, Slug: slug, Name: "Fixture", Status: model.AppStatusRunning,
+		StorageMountsJSON: `[{"container_path":"/app/data","storage_backend":"docker-volume","volume_name":"opc-vol-swarm-app-data"}]`}
+	if err := h.storage.CreateOrUpdateApp(t.Context(), app); err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		switch req.URL.Path {
+		case "/api/v2/login":
+			fmt.Fprint(w, `{"status":100,"data":{"token":"fixture"}}`)
+		case "/api/v2/user/apps/appDefinitions/delete":
+			fmt.Fprint(w, `{"status":100}`)
+		default:
+			http.NotFound(w, req)
+		}
+	}))
+	defer server.Close()
+	h.SetCapRoverClient(deploy.NewCapRoverClient(server.URL, "fixture", "apps.example.test"))
+	w := httptest.NewRecorder()
+	router.ServeHTTP(w, httptest.NewRequest(http.MethodDelete, "/api/v1/apps/"+slug+"?volume_action=recycle", nil))
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "Swarm") {
+		t.Fatalf("expected a manual recovery warning: %d %s", w.Code, w.Body)
+	}
+	var record model.AppResourceRecovery
+	if err := h.storage.DeployDB().First(&record, "application_id = ? AND kind = ?", id, "volume").Error; err != nil ||
+		record.State != recoveryRetained || record.OriginalName != volume {
+		t.Fatalf("expected retained Swarm volume: %+v (%v)", record, err)
 	}
 }
