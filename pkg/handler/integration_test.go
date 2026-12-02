@@ -128,7 +128,7 @@ func (f *fakeAccountCenter) client() *accountcenter.Client {
 func (f *fakeAccountCenter) setUser(unionNo, id string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.users[unionNo] = &accountcenter.SysUser{ID: id, UnionNo: unionNo, UserName: "员工-" + id}
+	f.users[unionNo] = &accountcenter.SysUser{ID: id, UnionNo: unionNo, UserName: "员工-" + id, Email: id + "@example.com"}
 }
 
 func (f *fakeAccountCenter) setError(unionNo string) {

@@ -342,10 +342,12 @@ func (h *Handler) OAuthCallback(c *gin.Context) {
 	// 2. 从统一账户中心精确获取员工信息 (姓名、官方邮箱、手机号、部门编码)
 	acUser, acErr := h.ac.GetUserByUnionNo(ctx, userInfo.UserID)
 	if acErr != nil {
-		log.Printf("[OAuth] Query account center failed for %s: %v, falling back to WeCom user/get", userInfo.UserID, acErr)
+		log.Printf("[OAuth] Query account center failed for %s: %v", userInfo.UserID, acErr)
+		c.JSON(http.StatusBadGateway, gin.H{"error": "account center unavailable, please retry later"})
+		return
 	}
 
-	// 降级兜底：企微原生 user/get
+	// 降级兜底：企微原生 user/get（仅当账户中心无此记录时尝试，且绝不拼接假邮箱）
 	var detail *wecom.UserDetail
 	if acUser == nil {
 		detail, err = h.wecom.GetUserDetailByID(userInfo.UserID)
@@ -369,15 +371,14 @@ func (h *Handler) OAuthCallback(c *gin.Context) {
 	if phone == "" {
 		phone = detail.Telephone
 	}
-	email := detail.BizMail
+	email := strings.TrimSpace(detail.BizMail)
 	if email == "" {
-		email = detail.Email
-	}
-	if email == "" && phone != "" {
-		email = fmt.Sprintf("%s@benlai.com", phone)
+		email = strings.TrimSpace(detail.Email)
 	}
 	if email == "" {
-		email = fmt.Sprintf("%s@wecom.local", strings.ToLower(detail.UserID))
+		log.Printf("[OAuth] User %s has no email in account center/wecom, denying login", userInfo.UserID)
+		c.JSON(http.StatusForbidden, gin.H{"error": "user email not found, please contact administrator"})
+		return
 	}
 
 	username := detail.Name

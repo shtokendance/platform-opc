@@ -381,3 +381,75 @@ func TestResolveCodeJWTSecret_FallbackOrder(t *testing.T) {
 		t.Fatalf("expected hardcoded default fallback, got %q", got)
 	}
 }
+
+func TestOAuthCallback_AccountCenterUnavailable_NoPhoneEmailFallback(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	acSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusBadGateway)
+		_, _ = w.Write([]byte("<html>502 Bad Gateway</html>"))
+	}))
+	t.Cleanup(acSrv.Close)
+
+	wk := &fakeWecomIdentity{}
+	wk.set("39327", nil)
+
+	h := &Handler{
+		ac:    accountcenter.NewClient(acSrv.URL),
+		wecom: wk,
+	}
+
+	r := gin.New()
+	r.GET("/wecom/callback", h.OAuthCallback)
+
+	w := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/wecom/callback?code=mock_code&state=code-desktop", nil)
+	r.ServeHTTP(w, req)
+
+	if w.Code != http.StatusBadGateway {
+		t.Fatalf("expected 502 when account center fails, got %d, body=%s", w.Code, w.Body.String())
+	}
+}
+
+func TestOAuthCallback_MissingEmail_NoPhoneEmailFallback(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	acSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]interface{}{
+			"data": map[string]interface{}{
+				"sysUsers": map[string]interface{}{
+					"edges": []map[string]interface{}{
+						{
+							"node": map[string]interface{}{
+								"id":       "u-no-email",
+								"userName": "方敏",
+								"mobile":   "18616916005",
+								"email":    "",
+								"unionNo":  "39327",
+							},
+						},
+					},
+				},
+			},
+		})
+	}))
+	t.Cleanup(acSrv.Close)
+
+	wk := &fakeWecomIdentity{}
+	wk.set("39327", nil)
+
+	h := &Handler{
+		ac:    accountcenter.NewClient(acSrv.URL),
+		wecom: wk,
+	}
+
+	r := gin.New()
+	r.GET("/wecom/callback", h.OAuthCallback)
+
+	w := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/wecom/callback?code=mock_code&state=code-desktop", nil)
+	r.ServeHTTP(w, req)
+
+	if w.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 when email is empty, got %d, body=%s", w.Code, w.Body.String())
+	}
+}
