@@ -3,6 +3,7 @@ package handler
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
@@ -145,6 +146,16 @@ func (h *Handler) PrepareApplicationPostgres(c *gin.Context) {
 		return
 	}
 	appID := uuid.New()
+	if app == nil {
+		allocationKey := fmt.Sprintf("%x", sha256.Sum256([]byte(slug+"\x00"+owner)))
+		for _, existing := range resources {
+			if existing.AllocationKey == allocationKey && existing.ApplicationOwner == owner {
+				if id, err := uuid.Parse(existing.ApplicationID); err == nil {
+					appID = id
+				}
+			}
+		}
+	}
 	if app != nil {
 		if app.CurrentVersion > 0 && h.appUsesResource(ctx, slug, source.ID) {
 			c.JSON(http.StatusOK, postgresResourceSummary(source))
@@ -152,27 +163,43 @@ func (h *Handler) PrepareApplicationPostgres(c *gin.Context) {
 		}
 		appID, owner = app.ID, app.CreatedBy
 	}
-	key := fmt.Sprintf("%x", sha256.Sum256([]byte(slug+"\x00"+owner)))
-	if app != nil && app.ReservationID != "" {
-		key = fmt.Sprintf("%x", sha256.Sum256([]byte(key+"\x00"+appID.String())))
+	allocationApp := model.DeployedApp{ID: appID, Slug: slug, CreatedBy: owner}
+	if app != nil {
+		allocationApp = *app
 	}
-	for _, resource := range resources {
-		if resource.AllocationKey == key ||
-			(app != nil && resource.SourceResourceID != "" && resource.ApplicationID == appID.String()) {
-			if resource.SourceResourceID != source.ID || (app != nil && resource.ApplicationID != app.ID.String()) {
-				writeErrorEnvelope(c, http.StatusConflict, "APP_POSTGRES_CHANGED", "应用已有其他 PostgreSQL 分配，请核对当前数据库")
-				return
-			}
-			c.JSON(http.StatusOK, postgresResourceSummary(resource))
-			return
-		}
-	}
-	resource, err := newApplicationPostgres(slug, owner, key, appID, source)
-	if err != nil || h.storage.UpsertDeployResource(ctx, &resource) != nil {
-		writeErrorEnvelope(c, http.StatusServiceUnavailable, "APP_POSTGRES_UNAVAILABLE", "无法登记应用专属 PostgreSQL 资源")
+	resource, err := h.registerApplicationPostgres(ctx, allocationApp, source)
+	if err != nil {
+		writeErrorEnvelope(c, http.StatusConflict, "APP_POSTGRES_CHANGED", err.Error())
 		return
 	}
 	c.JSON(http.StatusOK, postgresResourceSummary(resource))
+}
+
+func (h *Handler) registerApplicationPostgres(ctx context.Context, app model.DeployedApp, source model.DeployResource) (model.DeployResource, error) {
+	key := fmt.Sprintf("%x", sha256.Sum256([]byte(app.Slug+"\x00"+app.CreatedBy)))
+	if app.ReservationID != "" {
+		key = fmt.Sprintf("%x", sha256.Sum256([]byte(key+"\x00"+app.ID.String())))
+	}
+	resources, err := h.storage.ListDeployResources(ctx, false)
+	if err != nil {
+		return model.DeployResource{}, errors.New("无法读取应用专属 PostgreSQL 资源")
+	}
+	for _, resource := range resources {
+		if resource.AllocationKey == key || (resource.SourceResourceID != "" && resource.ApplicationID == app.ID.String()) {
+			if resource.SourceResourceID != source.ID || resource.ApplicationID != app.ID.String() || !resource.Enabled {
+				return model.DeployResource{}, errors.New("应用已有其他 PostgreSQL 分配，请核对当前数据库")
+			}
+			return resource, nil
+		}
+	}
+	resource, err := newApplicationPostgres(app.Slug, app.CreatedBy, key, app.ID, source)
+	if err != nil {
+		return model.DeployResource{}, err
+	}
+	if err := h.storage.UpsertDeployResource(ctx, &resource); err != nil {
+		return model.DeployResource{}, errors.New("无法登记应用专属 PostgreSQL 资源")
+	}
+	return resource, nil
 }
 
 func postgresResourceSummary(resource model.DeployResource) model.ResourceSummary {
@@ -196,16 +223,16 @@ func (h *Handler) canUseApplicationPostgres(ctx context.Context, slug, owner str
 	return err == nil && app.ID.String() == resource.ApplicationID && owner != "" && h.canManageApp(ctx, app, owner)
 }
 
-func (h *Handler) ensureManualApplicationPostgres(ctx context.Context, slug string, configs []model.AppConfigItem, resourceIDs []string) error {
+func (h *Handler) manualApplicationPostgresSource(ctx context.Context, slug string, configs []model.AppConfigItem, resourceIDs []string) (*model.DeployResource, error) {
 	keys := []string{"DB_NAME", "DB_DATABASE", "PGDATABASE", "POSTGRES_DB", "DATABASE_URL", "POSTGRES_URL", "DB_URL", "DB_DSN"}
 	if !slices.ContainsFunc(configs, func(item model.AppConfigItem) bool {
 		return item.ResourceID == "" && item.Value != "" && slices.Contains(keys, item.Key)
 	}) {
-		return nil
+		return nil, nil
 	}
 	env, err := h.runtimeAppEnvironment(h.loadEffectiveOnlineResources(ctx), resourceIDs, configs)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	values := make(map[string]string, len(env))
 	for _, item := range env {
@@ -216,11 +243,11 @@ func (h *Handler) ensureManualApplicationPostgres(ctx context.Context, slug stri
 	}
 	connection, err := postgresResourceURL(model.DeployResource{EnvVars: values})
 	if err != nil {
-		return nil
+		return nil, nil
 	}
 	target, err := pgx.ParseConfig(connection.String())
 	if err != nil || target.Database != applicationPostgresName(slug) {
-		return nil
+		return nil, nil
 	}
 	for _, source := range h.loadEffectiveDeployResources(ctx) {
 		if !source.Enabled || !applicationPostgresTemplate(source) || !h.isEnterpriseResourceAllowed(slug, source.ID) {
@@ -235,20 +262,44 @@ func (h *Handler) ensureManualApplicationPostgres(ctx context.Context, slug stri
 			target.User != admin.User || target.Password != admin.Password {
 			continue
 		}
-		app, err := h.storage.GetAppBySlug(ctx, slug)
-		if err != nil || app.ID == uuid.Nil {
-			return errors.New("无法核对应用身份，无法创建专属数据库")
-		}
-		resource, err := newApplicationPostgres(slug, app.CreatedBy, "", app.ID, source)
-		if err != nil {
-			return err
-		}
-		return h.ensureApplicationPostgres(ctx, resource)
+		return &source, nil
 	}
-	return nil
+	return nil, nil
+}
+
+func (h *Handler) ensureManualApplicationPostgres(ctx context.Context, slug string, configs []model.AppConfigItem, resourceIDs []string) error {
+	source, err := h.manualApplicationPostgresSource(ctx, slug, configs, resourceIDs)
+	if err != nil || source == nil {
+		return err
+	}
+	app, err := h.storage.GetAppBySlug(ctx, slug)
+	if err != nil || app.ID == uuid.Nil {
+		return errors.New("无法核对应用身份，无法创建专属数据库")
+	}
+	resource, err := h.registerApplicationPostgres(ctx, *app, *source)
+	if err != nil {
+		return err
+	}
+	keepLegacy := false
+	if app.CurrentVersion > 0 {
+		if active, err := h.storage.GetActiveAppVersion(ctx, slug); err == nil {
+			var previous []model.AppConfigItem
+			var previousResources []string
+			if json.Unmarshal([]byte(active.AppConfigJSON), &previous) == nil &&
+				(active.ResourceIDsJSON == "" || json.Unmarshal([]byte(active.ResourceIDsJSON), &previousResources) == nil) {
+				priorSource, err := h.manualApplicationPostgresSource(ctx, slug, previous, previousResources)
+				keepLegacy = err == nil && priorSource != nil && priorSource.ID == source.ID
+			}
+		}
+	}
+	return h.ensureApplicationPostgresWithLegacyReuse(ctx, resource, keepLegacy)
 }
 
 func (h *Handler) ensureApplicationPostgres(ctx context.Context, resource model.DeployResource) error {
+	return h.ensureApplicationPostgresWithLegacyReuse(ctx, resource, false)
+}
+
+func (h *Handler) ensureApplicationPostgresWithLegacyReuse(ctx context.Context, resource model.DeployResource, keepUnmarked bool) error {
 	source, err := h.storage.GetDeployResourceByID(ctx, resource.SourceResourceID)
 	if err != nil || !source.Enabled {
 		return errors.New("PostgreSQL 实例资源不可用")
@@ -285,7 +336,7 @@ func (h *Handler) ensureApplicationPostgres(ctx context.Context, resource model.
 
 	storedMarker, err := applicationPostgresMarker(ctx, conn, resource.DatabaseName)
 	if err == nil {
-		if marker != "" && storedMarker != marker {
+		if marker != "" && storedMarker != marker && !(keepUnmarked && storedMarker == "") {
 			return fmt.Errorf("%w：%s 已存在且不属于当前应用", errApplicationPostgresNameTaken, resource.DatabaseName)
 		}
 		return nil

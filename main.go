@@ -228,6 +228,8 @@ func main() {
 
 		// deploy-opc 管理面 API
 		adminAPI.GET("/deploy/apps", h.ListApps)
+		adminAPI.GET("/deploy/resource-recovery", h.AdminListAppResourceRecovery)
+		adminAPI.POST("/deploy/resource-recovery/:id", h.AdminUpdateAppResourceRecovery)
 		adminAPI.GET("/deploy/apps/backups", h.ListAppVolumeBackups)
 		adminAPI.GET("/deploy/apps/backups/:id/download", h.DownloadAppVolumeBackupFile)
 		adminAPI.DELETE("/deploy/apps/backups/:id", h.DeleteAppVolumeBackup)

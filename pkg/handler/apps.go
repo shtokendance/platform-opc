@@ -15,7 +15,6 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"weknora-tokendance/config"
@@ -52,32 +51,34 @@ type CheckSlugResponse struct {
 
 // AppDetailResponse 单个应用详情响应
 type AppDetailResponse struct {
-	ConfigFingerprint string                  `json:"config_fingerprint,omitempty"`
-	CanManage         bool                    `json:"can_manage"`
-	ID                uuid.UUID               `json:"id"`
-	Name              string                  `json:"name"`
-	Slug              string                  `json:"slug"`
-	Description       string                  `json:"description"`
-	AppURL            string                  `json:"app_url"`
-	ContainerPort     int                     `json:"container_port"`
-	Language          string                  `json:"language"`
-	RuntimeVersion    string                  `json:"runtime_version"`
-	DockerfileContent string                  `json:"dockerfile_content"`
-	CurrentVersion    int                     `json:"current_version"`
-	Status            string                  `json:"status"`
-	AppConfig         []model.AppConfigItem   `json:"app_config"`
-	ResourceIDs       []string                `json:"resource_ids"`
-	StorageMounts     []model.AppStorageMount `json:"storage_mounts"`
-	SkillName         string                  `json:"skill_name"`
-	SkillZipSHA256    string                  `json:"skill_zip_sha256,omitempty"`
-	CatalogSkillID    string                  `json:"catalog_skill_id"`
-	SkillSynced       bool                    `json:"skill_synced"`
-	BuildLog          string                  `json:"build_log"`
-	ErrorMessage      string                  `json:"error_message"`
-	CreatedBy         string                  `json:"created_by"`
-	Admins            []model.AppAdminSummary `json:"admins,omitempty"`
-	CreatedAt         time.Time               `json:"created_at"`
-	UpdatedAt         time.Time               `json:"updated_at"`
+	ResourceRecovery     bool                    `json:"resource_recovery,omitempty"`
+	RecoverableDatabases []string                `json:"recoverable_databases,omitempty"`
+	ConfigFingerprint    string                  `json:"config_fingerprint,omitempty"`
+	CanManage            bool                    `json:"can_manage"`
+	ID                   uuid.UUID               `json:"id"`
+	Name                 string                  `json:"name"`
+	Slug                 string                  `json:"slug"`
+	Description          string                  `json:"description"`
+	AppURL               string                  `json:"app_url"`
+	ContainerPort        int                     `json:"container_port"`
+	Language             string                  `json:"language"`
+	RuntimeVersion       string                  `json:"runtime_version"`
+	DockerfileContent    string                  `json:"dockerfile_content"`
+	CurrentVersion       int                     `json:"current_version"`
+	Status               string                  `json:"status"`
+	AppConfig            []model.AppConfigItem   `json:"app_config"`
+	ResourceIDs          []string                `json:"resource_ids"`
+	StorageMounts        []model.AppStorageMount `json:"storage_mounts"`
+	SkillName            string                  `json:"skill_name"`
+	SkillZipSHA256       string                  `json:"skill_zip_sha256,omitempty"`
+	CatalogSkillID       string                  `json:"catalog_skill_id"`
+	SkillSynced          bool                    `json:"skill_synced"`
+	BuildLog             string                  `json:"build_log"`
+	ErrorMessage         string                  `json:"error_message"`
+	CreatedBy            string                  `json:"created_by"`
+	Admins               []model.AppAdminSummary `json:"admins,omitempty"`
+	CreatedAt            time.Time               `json:"created_at"`
+	UpdatedAt            time.Time               `json:"updated_at"`
 }
 
 // UpdateAppConfigRequest 修改配置请求体
@@ -179,6 +180,11 @@ func (h *Handler) CheckSlug(c *gin.Context) {
 			return
 		}
 		if req.Release {
+			if !h.tryLockDeploySlug(slug) {
+				writeErrorEnvelope(c, http.StatusConflict, "APP_BUSY", "应用正在执行部署或管理操作")
+				return
+			}
+			defer h.unlockDeploySlug(slug)
 			existing, err := h.storage.GetAppBySlug(ctx, slug)
 			if errors.Is(err, gorm.ErrRecordNotFound) || (existing != nil &&
 				(existing.CreatedBy != owner || existing.ReservationID != id.String() || existing.Status != model.AppStatusDraft)) {
@@ -860,6 +866,11 @@ func (h *Handler) PublishApp(c *gin.Context) {
 			return
 		}
 	}
+	if err := h.checkRecoveryVolumeReservations(ctx, appID, storageMounts); err != nil {
+		h.unlockDeploySlug(slug)
+		writeErrorEnvelope(c, http.StatusConflict, "APP_STORAGE_RESERVED", err.Error())
+		return
+	}
 	if h.caproverClient != nil && deliveryRevisionID == uuid.Nil {
 		if err := h.caproverClient.CreateVolumePaths(ctx, storageMounts, previousMounts); err != nil {
 			h.unlockDeploySlug(slug)
@@ -1368,6 +1379,18 @@ func (h *Handler) GetApp(c *gin.Context) {
 	onlineResources := h.loadEffectiveOnlineResources(ctx)
 	view := h.appView(c, *app, onlineResources)
 	if h.canManageApp(ctx, app, c.GetString(appOwnerKey)) {
+		view.ResourceRecovery = true
+		deployResources, _ := h.storage.ListDeployResources(ctx, true)
+		for _, resource := range deployResources {
+			if resource.ApplicationID == app.ID.String() && resource.SourceResourceID != "" && resource.DatabaseName != "" {
+				view.RecoverableDatabases = append(view.RecoverableDatabases, resource.DatabaseName)
+			}
+		}
+		if len(view.RecoverableDatabases) == 0 {
+			if source, err := h.previousManualPostgres(ctx, *app); err == nil && source != nil {
+				view.RecoverableDatabases = []string{applicationPostgresName(slug)}
+			}
+		}
 		var configs []model.AppConfigItem
 		var ids []string
 		_ = json.Unmarshal([]byte(app.AppConfigJSON), &configs)
@@ -1557,6 +1580,10 @@ func (h *Handler) UpdateAppConfig(c *gin.Context) {
 	existingMounts, mountErr = deploy.ReconcileStorageMounts(slug, previousMounts, existingMounts)
 	if mountErr != nil {
 		c.JSON(400, gin.H{"error": mountErr.Error()})
+		return
+	}
+	if err := h.checkRecoveryVolumeReservations(ctx, app.ID, existingMounts); err != nil {
+		writeErrorEnvelope(c, http.StatusConflict, "APP_STORAGE_RESERVED", err.Error())
 		return
 	}
 	if err := h.checkObjectStorageChange(ctx, slug, req.ResourceIDs); err != nil {
@@ -1783,20 +1810,33 @@ func (h *Handler) AdminDeleteDeployApp(c *gin.Context) {
 		return
 	}
 	draftID := c.Query("draft_id")
-	if app, err := h.storage.GetAppBySlug(ctx, slug); err == nil && app.Status == model.AppStatusDraft {
-		if draftID != "" && draftID != app.ID.String() {
-			writeErrorEnvelope(c, http.StatusConflict, "APP_RESERVATION_CHANGED", "应用草稿已变化，请刷新后重试")
-			return
-		}
-		if err := h.storage.DeleteAppDraft(ctx, app); err != nil {
-			writeErrorEnvelope(c, http.StatusConflict, "APP_RESERVATION_CHANGED", "应用草稿已变化，请刷新后重试")
-			return
-		}
-		c.JSON(http.StatusOK, gin.H{"code": 0, "discarded_reservation_id": app.ReservationID})
+	appID := c.Query("app_id")
+	databaseAction := c.DefaultQuery("database_action", "retain")
+	volumeAction := c.DefaultQuery("volume_action", "retain")
+	if c.Query("volume_action") == "" && c.Query("purge_volumes") == "true" {
+		volumeAction = "recycle"
+	}
+	if (databaseAction != "retain" && databaseAction != "recycle") || (volumeAction != "retain" && volumeAction != "recycle") {
+		writeErrorEnvelope(c, http.StatusBadRequest, "APP_RECOVERY_INVALID", "无效的资源保留选项")
 		return
 	}
-	if draftID != "" {
-		writeErrorEnvelope(c, http.StatusConflict, "APP_RESERVATION_CHANGED", "应用已不处于草稿状态，请刷新后重试")
+	app, appErr := h.storage.GetAppBySlug(ctx, slug)
+	if appErr != nil && !errors.Is(appErr, gorm.ErrRecordNotFound) {
+		writeErrorEnvelope(c, http.StatusServiceUnavailable, "APP_RECOVERY_UNAVAILABLE", "无法读取应用")
+		return
+	}
+	if appID != "" && (app == nil || app.ID.String() != appID) {
+		writeErrorEnvelope(c, http.StatusConflict, "APP_CHANGED", "应用已变化，请刷新后重试")
+		return
+	}
+	isDraft := app != nil && app.Status == model.AppStatusDraft
+	if draftID != "" && (!isDraft || draftID != app.ID.String()) {
+		writeErrorEnvelope(c, http.StatusConflict, "APP_RESERVATION_CHANGED", "应用草稿已变化，请刷新后重试")
+		return
+	}
+
+	if app == nil {
+		c.JSON(http.StatusOK, gin.H{"code": 0, "slug": slug})
 		return
 	}
 
@@ -1807,80 +1847,58 @@ func (h *Handler) AdminDeleteDeployApp(c *gin.Context) {
 		return
 	}
 
-	purgeVolumes := c.Query("purge_volumes") == "true"
-	var localDirectories []applicationLocalDirectory
-	if purgeVolumes {
-		var err error
-		localDirectories, err = h.applicationLocalDirectories(ctx, slug)
-		if err != nil {
-			writeErrorEnvelope(c, http.StatusConflict, "APP_STORAGE_UNVERIFIED", err.Error())
-			return
-		}
-	}
 	cleanCtx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
+	records, err := h.recordAppResourceRecovery(cleanCtx, *app, c.GetString(appOwnerKey), databaseAction, volumeAction)
+	if err != nil {
+		writeErrorEnvelope(c, http.StatusConflict, "APP_STORAGE_UNVERIFIED", err.Error())
+		return
+	}
+
+	if databaseAction == "recycle" && !slices.ContainsFunc(records, func(record model.AppResourceRecovery) bool { return record.Kind == "postgres" }) {
+		writeErrorEnvelope(c, http.StatusConflict, "APP_DATABASE_UNVERIFIED", "未找到可核对归属的平台专属 PostgreSQL 数据库")
+		return
+	}
+	if isDraft {
+		if err := h.storage.DeleteAppDraft(ctx, app); err != nil {
+			writeErrorEnvelope(c, http.StatusConflict, "APP_RESERVATION_CHANGED", "应用草稿已变化，请刷新后重试")
+			return
+		}
+		warnings := h.quarantinePendingAppResources(cleanCtx, records, volumeAction)
+		c.JSON(http.StatusOK, gin.H{"code": 0, "discarded_reservation_id": app.ReservationID, "recovery_warnings": warnings})
+		return
+	}
+
 	if h.caproverClient != nil {
 		if err := h.caproverClient.DeleteApp(cleanCtx, slug); err != nil {
 			writeErrorEnvelope(c, http.StatusBadGateway, "APP_SERVICE_DELETE_FAILED", err.Error())
 			return
 		}
-	} else if len(localDirectories) > 0 {
-		writeErrorEnvelope(c, http.StatusBadGateway, "APP_STORAGE_DELETE_FAILED", "未连接 Deploy，无法清理本地存储")
+	} else if appID != "" || ((databaseAction == "recycle" || volumeAction == "recycle") && len(records) > 0) {
+		writeErrorEnvelope(c, http.StatusBadGateway, "APP_SERVICE_DELETE_FAILED", "未连接 Deploy，无法确认应用已下线")
 		return
 	}
-	for _, directory := range localDirectories {
-		if err := h.caproverClient.RemoveLocalApplicationDirectory(cleanCtx, directory.nodeID, directory.root, directory.name); err != nil {
-			writeErrorEnvelope(c, http.StatusBadGateway, "APP_STORAGE_DELETE_FAILED", "应用已下线，本地存储清理未完成，可重试删除。 "+err.Error())
-			return
+
+	if store := h.resolveArtifactStore(cleanCtx); store != nil {
+		if err := store.DeleteAppPrefix(cleanCtx, slug); err != nil {
+			log.Printf("[AdminDeleteDeployApp][%s] ArtifactStore DeleteAppPrefix warning: %v", slug, err)
 		}
 	}
-
-	_ = h.storage.DeleteDeployResource(cleanCtx, "db-"+slug)
-	if err := h.storage.DeleteAppBySlug(cleanCtx, slug); err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
-		c.JSON(http.StatusInternalServerError, gin.H{"code": -1, "message": err.Error()})
+	if err := h.storage.DeleteAppBySlug(cleanCtx, slug, app.ID); err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			writeErrorEnvelope(c, http.StatusConflict, "APP_CHANGED", "应用已变化，请刷新")
+		} else {
+			writeErrorEnvelope(c, http.StatusServiceUnavailable, "APP_DELETE_UNAVAILABLE", "应用元数据删除未完成，请重试")
+		}
 		return
 	}
-	_ = h.storage.MarkAppVolumeBackupsAppDeleted(cleanCtx, slug)
-
-	var wg sync.WaitGroup
-
-	store := h.resolveArtifactStore(cleanCtx)
-	if store != nil {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			if err := store.DeleteAppPrefix(cleanCtx, slug); err != nil {
-				log.Printf("[AdminDeleteDeployApp][%s] ArtifactStore DeleteAppPrefix warning: %v", slug, err)
-			}
-		}()
-	}
-
-	if purgeVolumes {
-		si := h.getStorageInspector()
-		vols, _ := si.QueryDockerVolumesRaw(cleanCtx)
-		volPrefix := fmt.Sprintf("opc-vol-%s-", slug)
-		for _, v := range vols {
-			if v != nil && strings.HasPrefix(v.Name, volPrefix) {
-				volName := v.Name
-				wg.Add(1)
-				go func(name string) {
-					defer wg.Done()
-					if err := si.RemoveDockerVolume(cleanCtx, name, true); err != nil {
-						log.Printf("[AdminDeleteDeployApp][%s] remove volume %s warning: %v", slug, name, err)
-					} else {
-						log.Printf("[AdminDeleteDeployApp][%s] removed volume %s", slug, name)
-					}
-				}(volName)
-			}
-		}
-	}
-
-	wg.Wait()
+	warnings := h.quarantinePendingAppResources(cleanCtx, records, volumeAction)
 
 	c.JSON(http.StatusOK, gin.H{
-		"code":    0,
-		"message": fmt.Sprintf("应用 %s 及其容器服务、版本历史与制品归档已彻底删除", slug),
-		"slug":    slug,
+		"code":              0,
+		"message":           fmt.Sprintf("应用 %s 已删除", slug),
+		"slug":              slug,
+		"recovery_warnings": warnings,
 	})
 }
 

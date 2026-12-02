@@ -534,5 +534,12 @@ func (h *Handler) referencedAppVolumes(ctx context.Context) (map[string]bool, er
 			return nil, err
 		}
 	}
+	recovered, err := h.protectedRecoveryVolumes(ctx)
+	if err != nil {
+		return nil, err
+	}
+	for _, record := range recovered {
+		refs[record.OriginalName] = true
+	}
 	return refs, nil
 }

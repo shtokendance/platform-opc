@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"testing"
 
+	"weknora-tokendance/config"
 	"weknora-tokendance/pkg/model"
 
 	"github.com/glebarez/sqlite"
@@ -195,5 +196,27 @@ func TestOnlySuccessfulDeploymentsGetVersionNumbers(t *testing.T) {
 	attempts, err := s.ListAppVersions(ctx, slug)
 	if err != nil || len(attempts) != 7 {
 		t.Fatalf("lost deployment records: %+v, %v", attempts, err)
+	}
+}
+
+func TestBootstrapDoesNotReimportDeletedStatelessLegacyApplication(t *testing.T) {
+	s := setupAppTestDB(t)
+	s.deployDB = setupAppTestDB(t).db
+	ctx := t.Context()
+	legacy := &model.DeployedApp{ID: uuid.New(), Slug: "stateless-legacy", Name: "Legacy", Status: model.AppStatusRunning, CurrentVersion: 1}
+	if err := s.db.Create(legacy).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := s.BootstrapDeployDB(ctx, nil, config.DatabaseConfig{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.DeleteAppBySlug(ctx, legacy.Slug, legacy.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.BootstrapDeployDB(ctx, nil, config.DatabaseConfig{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.GetAppBySlug(ctx, legacy.Slug); !errors.Is(err, gorm.ErrRecordNotFound) {
+		t.Fatalf("deleted legacy application was reimported: %v", err)
 	}
 }
