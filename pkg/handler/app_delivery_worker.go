@@ -288,7 +288,8 @@ func (h *Handler) finishDeploymentCleanup(ctx context.Context, attempt model.App
 	}
 	if attempt.Version == 0 {
 		if err := h.storage.DeployDB().WithContext(ctx).Model(&model.DeployedApp{}).
-			Where("slug = ? AND current_version = 0", attempt.AppSlug).Update("status", model.AppStatusFailed).Error; err != nil {
+			Where("slug = ? AND current_version = 0", attempt.AppSlug).
+			Updates(map[string]any{"status": model.AppStatusFailed, "error_message": attempt.ErrorMessage}).Error; err != nil {
 			return
 		}
 	}
@@ -525,23 +526,37 @@ func (h *Handler) executeDeliveryCutover(ctx context.Context, attempt *model.App
 					return
 				}
 			}
+			if !running {
+				failureKind = "startup"
+			}
 			env, envErr := h.runtimeAppEnvironment(resources, ids, configs)
-			message := "Application startup or domain check failed"
+			message := "应用验收失败，请查看本次部署日志"
+			if failureKind == "startup" {
+				message = "应用容器未能持续运行，请查看本次部署日志"
+			}
 			logs := attempt.BuildLog
 			if envErr == nil {
-				message = redactAppRuntimeLogs(err.Error(), env)
-				logs += "\n[Deployment]\n" + redactAppRuntimeLogs(strings.Join([]string{runtimeLog, domainLog, message}, "\n"), env)
+				rawFailure := redactAppRuntimeLogs(err.Error(), env)
+				if failureKind != "startup" {
+					message = rawFailure
+				}
+				logs += "\n[Deployment]\n" + redactAppRuntimeLogs(strings.Join([]string{runtimeLog, domainLog, rawFailure, detail}, "\n"), env)
 				logCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 				_, image, imageErr := client.GetAppImageInfo(logCtx, slug)
-				if imageErr == nil && image == attempt.DeployedImageName {
+				if imageErr == nil && image != "" && image == attempt.DeployedImageName {
 					if output, logErr := client.RuntimeLogs(logCtx, slug); logErr == nil && output != "" {
-						logs += "\n[Container logs]\n" + redactAppRuntimeLogs(output, env)
+						output = redactAppRuntimeLogs(output, env)
+						logs += "\n[Container logs]\n" + output
 					} else if logErr != nil {
 						logs += "\n[Container logs] " + redactAppRuntimeLogs(logErr.Error(), env)
 					}
 				}
 				cancel()
+				if failureKind == "startup" {
+					message = deliveryFailureSummary(message, logs)
+				}
 			}
+
 			// An unchanged data binding can use the prior application image.
 			// A copied database may now hold live writes and must be kept.
 			step := deliveryFenceNew

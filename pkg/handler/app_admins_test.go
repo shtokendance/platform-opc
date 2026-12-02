@@ -89,6 +89,8 @@ func TestAppAdminsAuthorizationLifecycle(t *testing.T) {
 		switch req.URL.Path {
 		case "/api/v2/login":
 			_, _ = w.Write([]byte(`{"status":100,"data":{"token":"tok"}}`))
+		case "/api/v2/user/apps/runtime/owned-app":
+			_, _ = w.Write([]byte(`{"status":100,"data":{"desiredInstances":1,"currentTasks":[{"state":"running"}]}}`))
 		default:
 			_, _ = w.Write([]byte(`{"status":100,"data":{}}`))
 		}

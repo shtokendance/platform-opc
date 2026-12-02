@@ -285,15 +285,19 @@ func TestDeliveryStartupCheckDistinguishesRunningVersions(t *testing.T) {
 }
 
 func TestArchivedDeliveryBuildAndRuntimeAssessments(t *testing.T) {
-	testArchivedDelivery(t, 0)
+	testArchivedDelivery(t, 0, false)
 }
 
 func TestArchivedDeliveryChecksDomainWithoutAI(t *testing.T) {
-	t.Run("protected entry", func(t *testing.T) { testArchivedDelivery(t, http.StatusUnauthorized) })
-	t.Run("unavailable entry", func(t *testing.T) { testArchivedDelivery(t, http.StatusBadGateway) })
+	t.Run("protected entry", func(t *testing.T) { testArchivedDelivery(t, http.StatusUnauthorized, false) })
+	t.Run("unavailable entry", func(t *testing.T) { testArchivedDelivery(t, http.StatusBadGateway, false) })
 }
 
-func testArchivedDelivery(t *testing.T, domainStatus int) {
+func TestFirstDeployRetryCanCorrectConfigurationAfterBuildFailure(t *testing.T) {
+	testArchivedDelivery(t, http.StatusOK, true)
+}
+
+func testArchivedDelivery(t *testing.T, domainStatus int, failBuild bool) {
 	t.Helper()
 	h, _ := setupTestAppHandler(t)
 	h.cfg.SystemAESKey = strings.Repeat("k", 32)
@@ -357,7 +361,13 @@ func testArchivedDelivery(t *testing.T, domainStatus int) {
 		case r.URL.Path == "/api/v2/user/apps/appDefinitions" && r.Method == http.MethodGet:
 			_, _ = fmt.Fprintf(w, `{"status":100,"data":{"appDefinitions":[{"appName":%q,"deployedVersion":1,"versions":[{"version":1,"deployedImageName":%q}]}]}}`, slug, image)
 		case strings.Contains(r.URL.Path, "/builds/") && r.Method == http.MethodGet:
+			if failBuild {
+				fmt.Fprint(w, `{"status":100,"data":{"status":"failed","error":"fixture build failed","log":"build failed before any container started"}}`)
+				return
+			}
 			_, _ = fmt.Fprintf(w, `{"status":100,"data":{"status":"built","image":%q,"log":"fixture build output"}}`, image)
+		case strings.Contains(r.URL.Path, "/builds/") && r.Method == http.MethodDelete:
+			fmt.Fprint(w, `{"status":100,"data":{"stopped":true}}`)
 		case strings.Contains(r.URL.Path, "/builds/"):
 			_, _ = w.Write([]byte(`{"status":101}`))
 		case strings.Contains(r.URL.Path, "/candidates/") && strings.HasSuffix(r.URL.Path, "/probe"):
@@ -490,17 +500,42 @@ func testArchivedDelivery(t *testing.T, domainStatus int) {
 		}
 		t.Fatalf("timed out waiting for %s", expected)
 	}
+	runStep := func() model.AppDeploymentVersion {
+		t.Helper()
+		var attempt model.AppDeploymentVersion
+		if err := h.storage.DeployDB().First(&attempt, "app_slug = ? AND request_id = ?", slug, "test-request").Error; err != nil {
+			t.Fatal(err)
+		}
+		h.executeAppDelivery(t.Context(), attempt)
+		return attempt
+	}
+	if failBuild {
+		wait("failed")
+		for deadline := time.Now().Add(2 * time.Second); runStep().DeliveryStep != ""; {
+			if time.Now().After(deadline) {
+				t.Fatal("failed build cleanup did not finish")
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		if starts.Load() != 0 || candidateStarts.Load() != 0 {
+			t.Fatal("a container started after the failed build")
+		}
+		plan = strings.ReplaceAll(plan, fixtureValue, "corrected-fixture-value")
+		rev = uuid.NewString()
+		if saved := submit("/deliveries", map[string]string{"slug": slug, "revision": rev}, true); saved.Code != http.StatusCreated {
+			t.Fatalf("save corrected delivery: %d %s", saved.Code, saved.Body)
+		}
+		fields["request_id"] = "retry-request"
+		fields["delivery_revision"] = rev
+		fields["delivery_plan"] = plan
+		fields["app_config"] = `[{"key":"DATA_CIPHER","value":"corrected-fixture-value"}]`
+		if retried := submit("/publish", fields, false); retried.Code != http.StatusAccepted {
+			t.Fatalf("retry with corrected configuration: %d %s", retried.Code, retried.Body)
+		}
+		return
+	}
 	if domainStatus != 0 {
 		wait("promoting")
-		runStep := func() model.AppDeploymentVersion {
-			t.Helper()
-			var attempt model.AppDeploymentVersion
-			if err := h.storage.DeployDB().First(&attempt, "app_slug = ? AND request_id = ?", slug, "test-request").Error; err != nil {
-				t.Fatal(err)
-			}
-			h.executeAppDelivery(t.Context(), attempt)
-			return attempt
-		}
 		runStep()
 		if domainStatus == http.StatusBadGateway {
 			runStep()
@@ -705,5 +740,80 @@ func TestDeploymentValuesAreVisibleOnlyInAppContext(t *testing.T) {
 		} else if out.Code != http.StatusForbidden {
 			t.Fatal("another app operator could preview these values")
 		}
+	}
+}
+
+func TestRemoteHealthCheckRetainsFailedStartupCause(t *testing.T) {
+	h, router := setupTestAppHandler(t)
+	const slug = "failed-app"
+	domain := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusOK) }))
+	defer domain.Close()
+	app := model.DeployedApp{ID: uuid.New(), Slug: slug, Name: "Fixture", AppURL: domain.URL, Status: model.AppStatusBuilding}
+	attempt := model.AppDeploymentVersion{ID: uuid.New(), AppSlug: slug, RequestID: "failed-boot", DeliveryRevision: uuid.New(),
+		Status: model.AppStatusFailed, ErrorMessage: "应用容器未能持续运行", AppConfigJSON: "[]",
+		DeployedImageName: "img-failed-app:1",
+		BuildLog:          "镜像已构建\n[Deployment]\nexec /app/start.sh: exec format error\n[Container logs] unavailable"}
+	if err := h.storage.SavePublishedAppAndVersion(t.Context(), &app, &attempt); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.storage.DeployDB().Model(&app).Update("status", model.AppStatusFailed).Error; err != nil {
+		t.Fatal(err)
+	}
+	var online atomic.Bool
+	cap := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v2/login":
+			fmt.Fprint(w, `{"status":100,"data":{"token":"fixture"}}`)
+		case "/api/v2/user/apps/runtime/" + slug:
+			if online.Load() {
+				fmt.Fprint(w, `{"status":100,"data":{"desiredInstances":0}}`)
+			} else {
+				http.Error(w, "temporarily unavailable", http.StatusServiceUnavailable)
+			}
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer cap.Close()
+	h.SetCapRoverClient(deploy.NewCapRoverClient(cap.URL, "fixture", "apps.example.test"))
+	recheck := func() *httptest.ResponseRecorder {
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/api/v1/apps/"+slug+"/recheck", nil))
+		return w
+	}
+	if w := recheck(); w.Code != http.StatusServiceUnavailable {
+		t.Fatalf("cannot infer not running when Swarm cannot be reached: %d %s", w.Code, w.Body)
+	}
+	checkAttempt := func() *httptest.ResponseRecorder {
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/api/v1/apps/"+slug+"/requests/failed-boot?startup_check=1", nil))
+		return w
+	}
+	if w := checkAttempt(); w.Code != http.StatusServiceUnavailable {
+		t.Errorf("attempt recheck must report unavailable runtime separately: %d %s", w.Code, w.Body)
+	}
+	online.Store(true)
+	if w := checkAttempt(); w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"target_running":false`) {
+		t.Errorf("attempt recheck must report an observed stopped runtime: %d %s", w.Code, w.Body)
+	}
+	if w := recheck(); w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "exec format error") ||
+		!strings.Contains(w.Body.String(), `"container_running":false`) {
+		t.Fatalf("health check lost the recorded startup cause: %d %s", w.Code, w.Body)
+	}
+	w := httptest.NewRecorder()
+	router.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/api/v1/apps/"+slug+"/logs", nil))
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"runtime_source":"failed_attempt"`) ||
+		!strings.Contains(w.Body.String(), `exec /app/start.sh: exec format error`) {
+		t.Fatalf("application logs lost the finished attempt's container output: %d %s", w.Code, w.Body)
+	}
+}
+
+func TestStartupFailureSummaryUsesTheContainerError(t *testing.T) {
+	const output = "2026-12-02T04:22:32Z exec /app/start.sh: exec format error"
+	if summary := summarizeContainerStartupFailure(output); !strings.Contains(summary, "/app/start.sh") || !strings.Contains(summary, "脚本") {
+		t.Fatalf("startup script cause not translated: %q", summary)
+	}
+	if summary := summarizeContainerStartupFailure("runtime is starting normally"); summary != "" {
+		t.Fatalf("unexpected startup failure: %q", summary)
 	}
 }
