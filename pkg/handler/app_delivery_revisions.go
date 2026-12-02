@@ -58,10 +58,12 @@ func (h *Handler) SaveAppDeliveryRevision(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid application or delivery revision"})
 		return
 	}
-	if !h.checkAppOwner(c, slug, true) {
-		return
-	}
-	if !h.checkInitialAppReservation(c, slug, c.PostForm("reservation_id")) {
+	if retryID := c.PostForm("retry_app_id"); retryID != "" {
+		app := h.firstDeploymentRetryApp(c, slug, retryID)
+		if app == nil || !h.allowFirstDeploymentRetry(c, app) {
+			return
+		}
+	} else if !h.checkAppOwner(c, slug, true) || !h.checkInitialAppReservation(c, slug, c.PostForm("reservation_id")) {
 		return
 	}
 	plan, err := readDeliveryUpload(c, "delivery_plan", 2<<20)

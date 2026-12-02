@@ -80,7 +80,7 @@ func (h *Handler) requireAppCreator(c *gin.Context) {
 
 func (h *Handler) requireAppVisibility(c *gin.Context) {
 	app, err := h.storage.GetAppBySlug(c.Request.Context(), c.Param("slug"))
-	if err != nil || !appVisibleTo(*app, c.GetString(appOwnerKey)) {
+	if err != nil || !h.appVisibleTo(c.Request.Context(), *app, c.GetString(appOwnerKey)) {
 		c.AbortWithStatusJSON(http.StatusNotFound, gin.H{"error": "app not found"})
 	}
 }
