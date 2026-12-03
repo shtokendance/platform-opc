@@ -260,6 +260,7 @@ func (h *Handler) buildCodeJWTClaims(userID, email, username, deptCode, deptName
 	sid := uuid.New().String()
 	return jwt.MapClaims{
 		"sub":             userUUID,
+		"wecom_id":        userID,
 		"email":           email,
 		"name":            username,
 		"dept_code":       deptCode,
