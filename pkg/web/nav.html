@@ -91,144 +91,31 @@
       <!-- 主体区域 -->
       <main class="w-full max-w-[1600px] min-w-0 mx-auto space-y-8 px-4 py-6 sm:px-6 lg:px-8">
 
-      <!-- 平台组件 -->
-      {{if .PlatformCount}}
+      {{range .Groups}}
       <section>
         <div class="flex items-center space-x-2 mb-4">
-          <h2 class="text-sm font-bold text-slate-900">平台组件</h2>
-          <span class="px-2 py-0.5 rounded text-[11px] bg-indigo-100 text-indigo-700 font-semibold border border-indigo-200">{{.PlatformCount}}</span>
+          <h2 class="text-sm font-bold text-slate-900">{{.Name}}</h2>
+          <span class="px-2 py-0.5 rounded text-[11px] font-semibold border {{.BadgeClass}}">{{len .Items}}</span>
         </div>
 
         <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-
-          <!-- LLM Gateway Admin -->
-          {{if .Nav.LLMGatewayURL}}
-          <a href="{{.Nav.LLMGatewayURL}}" target="_blank" rel="noopener noreferrer"
-             class="group bg-white rounded-xl p-5 border border-slate-200 shadow-sm hover:border-indigo-300 hover:shadow-md hover:-translate-y-0.5 transition-all duration-200 flex flex-col">
+          {{range .Items}}
+          <a href="{{.URL}}"{{if .NewTab}} target="_blank" rel="noopener noreferrer"{{end}}
+             class="group bg-white rounded-xl p-5 border border-slate-200 shadow-sm {{.CardBorder}} hover:shadow-md hover:-translate-y-0.5 transition-all duration-200 flex flex-col">
             <div class="flex items-start justify-between">
-              <div class="w-11 h-11 rounded-xl bg-indigo-50 flex items-center justify-center text-xl">🧠</div>
-              <span class="text-[10px] font-semibold text-slate-500 bg-slate-100 border border-slate-200 px-2 py-0.5 rounded-full">生产</span>
+              <div class="w-11 h-11 rounded-xl {{.IconBg}} flex items-center justify-center text-xl">{{.Icon}}</div>
+              <span class="text-[10px] font-semibold px-2 py-0.5 rounded-full border {{.BadgeClass}}">{{.Badge}}</span>
             </div>
-            <h3 class="mt-4 text-sm font-bold text-slate-900 group-hover:text-indigo-700 transition-colors">LLM Gateway Admin</h3>
-            <p class="mt-1 text-xs text-slate-500 leading-relaxed">llm-gateway 管理台：模型接入、路由与密钥配置</p>
+            <h3 class="mt-4 text-sm font-bold text-slate-900 {{.TitleHover}} transition-colors">{{.Title}}</h3>
+            <p class="mt-1 text-xs text-slate-500 leading-relaxed">{{.Description}}</p>
             <div class="mt-4 pt-3 border-t border-slate-100 flex items-center justify-between gap-2">
-              <code class="text-[11px] text-slate-400 truncate">{{.Nav.LLMGatewayURL}}</code>
-              <svg class="w-4 h-4 flex-shrink-0 text-slate-300 group-hover:text-indigo-500 transition-colors" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+              <code class="text-[11px] text-slate-400 truncate">{{.URL}}</code>
+              <svg class="w-4 h-4 flex-shrink-0 text-slate-300 {{.ArrowHover}} transition-colors" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                 <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M10 6H6a2 2 0 00-2 2v10a2 2 0 002 2h10a2 2 0 002-2v-4M14 4h6m0 0v6m0-6L10 14"></path>
               </svg>
             </div>
           </a>
           {{end}}
-
-          <!-- MCP Admin -->
-          {{if .Nav.MCPAdminURL}}
-          <a href="{{.Nav.MCPAdminURL}}" target="_blank" rel="noopener noreferrer"
-             class="group bg-white rounded-xl p-5 border border-slate-200 shadow-sm hover:border-emerald-300 hover:shadow-md hover:-translate-y-0.5 transition-all duration-200 flex flex-col">
-            <div class="flex items-start justify-between">
-              <div class="w-11 h-11 rounded-xl bg-emerald-50 flex items-center justify-center text-xl">🛠️</div>
-              <span class="text-[10px] font-semibold text-slate-500 bg-slate-100 border border-slate-200 px-2 py-0.5 rounded-full">生产</span>
-            </div>
-            <h3 class="mt-4 text-sm font-bold text-slate-900 group-hover:text-emerald-700 transition-colors">MCP Admin</h3>
-            <p class="mt-1 text-xs text-slate-500 leading-relaxed">mcp-admin 管理台：MCP 服务与工具注册发布管理</p>
-            <div class="mt-4 pt-3 border-t border-slate-100 flex items-center justify-between gap-2">
-              <code class="text-[11px] text-slate-400 truncate">{{.Nav.MCPAdminURL}}</code>
-              <svg class="w-4 h-4 flex-shrink-0 text-slate-300 group-hover:text-emerald-500 transition-colors" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M10 6H6a2 2 0 00-2 2v10a2 2 0 002 2h10a2 2 0 002-2v-4M14 4h6m0 0v6m0-6L10 14"></path>
-              </svg>
-            </div>
-          </a>
-          {{end}}
-
-          <!-- MCP Gateway -->
-          {{if .Nav.MCPGatewayURL}}
-          <a href="{{.Nav.MCPGatewayURL}}" target="_blank" rel="noopener noreferrer"
-             class="group bg-white rounded-xl p-5 border border-slate-200 shadow-sm hover:border-sky-300 hover:shadow-md hover:-translate-y-0.5 transition-all duration-200 flex flex-col">
-            <div class="flex items-start justify-between">
-              <div class="w-11 h-11 rounded-xl bg-sky-50 flex items-center justify-center text-xl">🔌</div>
-              <span class="text-[10px] font-semibold text-slate-500 bg-slate-100 border border-slate-200 px-2 py-0.5 rounded-full">生产</span>
-            </div>
-            <h3 class="mt-4 text-sm font-bold text-slate-900 group-hover:text-sky-700 transition-colors">MCP Gateway</h3>
-            <p class="mt-1 text-xs text-slate-500 leading-relaxed">mcp-gateway 服务网关：MCP 协议对外访问入口</p>
-            <div class="mt-4 pt-3 border-t border-slate-100 flex items-center justify-between gap-2">
-              <code class="text-[11px] text-slate-400 truncate">{{.Nav.MCPGatewayURL}}</code>
-              <svg class="w-4 h-4 flex-shrink-0 text-slate-300 group-hover:text-sky-500 transition-colors" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M10 6H6a2 2 0 00-2 2v10a2 2 0 002 2h10a2 2 0 002-2v-4M14 4h6m0 0v6m0-6L10 14"></path>
-              </svg>
-            </div>
-          </a>
-          {{end}}
-
-          <!-- Deploy-OPC 平台资源与部署治理中心 -->
-          {{if .Nav.DeployPath}}
-          <a href="{{.Nav.DeployPath}}"
-             class="group bg-white rounded-xl p-5 border border-slate-200 shadow-sm hover:border-emerald-300 hover:shadow-md hover:-translate-y-0.5 transition-all duration-200 flex flex-col">
-            <div class="flex items-start justify-between">
-              <div class="w-11 h-11 rounded-xl bg-emerald-50 flex items-center justify-center text-xl">🚀</div>
-              <span class="text-[10px] font-semibold text-emerald-700 bg-emerald-50 border border-emerald-200 px-2 py-0.5 rounded-full">deploy-opc</span>
-            </div>
-            <h3 class="mt-4 text-sm font-bold text-slate-900 group-hover:text-emerald-700 transition-colors">Deploy-OPC 资源与部署治理</h3>
-            <p class="mt-1 text-xs text-slate-500 leading-relaxed">应用信息与 Dockerfile 管理、基础服务资源配置、Dockerfile 语言模板库</p>
-            <div class="mt-4 pt-3 border-t border-slate-100 flex items-center justify-between gap-2">
-              <code class="text-[11px] text-slate-400 truncate">{{.Nav.DeployPath}}</code>
-              <svg class="w-4 h-4 flex-shrink-0 text-slate-300 group-hover:text-emerald-500 transition-colors" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M10 6H6a2 2 0 00-2 2v10a2 2 0 002 2h10a2 2 0 002-2v-4M14 4h6m0 0v6m0-6L10 14"></path>
-              </svg>
-            </div>
-          </a>
-          {{end}}
-
-          <!-- Knowledge OPC -->
-          {{if .Nav.KnowledgeURL}}
-          <a href="{{.Nav.KnowledgeURL}}" target="_blank" rel="noopener noreferrer"
-             class="group bg-white rounded-xl p-5 border border-slate-200 shadow-sm hover:border-amber-300 hover:shadow-md hover:-translate-y-0.5 transition-all duration-200 flex flex-col">
-            <div class="flex items-start justify-between">
-              <div class="w-11 h-11 rounded-xl bg-amber-50 flex items-center justify-center text-xl">📚</div>
-              <span class="text-[10px] font-semibold text-slate-500 bg-slate-100 border border-slate-200 px-2 py-0.5 rounded-full">生产</span>
-            </div>
-            <h3 class="mt-4 text-sm font-bold text-slate-900 group-hover:text-amber-700 transition-colors">Knowledge OPC</h3>
-            <p class="mt-1 text-xs text-slate-500 leading-relaxed">knowledage-opc 知识库平台主站：空间与文档管理</p>
-            <div class="mt-4 pt-3 border-t border-slate-100 flex items-center justify-between gap-2">
-              <code class="text-[11px] text-slate-400 truncate">{{.Nav.KnowledgeURL}}</code>
-              <svg class="w-4 h-4 flex-shrink-0 text-slate-300 group-hover:text-amber-500 transition-colors" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M10 6H6a2 2 0 00-2 2v10a2 2 0 002 2h10a2 2 0 002-2v-4M14 4h6m0 0v6m0-6L10 14"></path>
-              </svg>
-            </div>
-          </a>
-          {{end}}
-
-        </div>
-      </section>
-      {{end}}
-
-      <!-- 可观测性 -->
-      {{if .ObservabilityCount}}
-      <section>
-        <div class="flex items-center space-x-2 mb-4">
-          <h2 class="text-sm font-bold text-slate-900">可观测性</h2>
-          <span class="px-2 py-0.5 rounded text-[11px] bg-rose-100 text-rose-700 font-semibold border border-rose-200">{{.ObservabilityCount}}</span>
-        </div>
-
-        <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-
-          <!-- Langfuse -->
-          {{if .Nav.LangfuseURL}}
-          <a href="{{.Nav.LangfuseURL}}" target="_blank" rel="noopener noreferrer"
-             class="group bg-white rounded-xl p-5 border border-slate-200 shadow-sm hover:border-rose-300 hover:shadow-md hover:-translate-y-0.5 transition-all duration-200 flex flex-col">
-            <div class="flex items-start justify-between">
-              <div class="w-11 h-11 rounded-xl bg-rose-50 flex items-center justify-center text-xl">📈</div>
-              <span class="text-[10px] font-semibold text-slate-500 bg-slate-100 border border-slate-200 px-2 py-0.5 rounded-full">生产</span>
-            </div>
-            <h3 class="mt-4 text-sm font-bold text-slate-900 group-hover:text-rose-700 transition-colors">Langfuse</h3>
-            <p class="mt-1 text-xs text-slate-500 leading-relaxed">LLM 可观测平台：调用追踪、评测与成本分析</p>
-            <div class="mt-4 pt-3 border-t border-slate-100 flex items-center justify-between gap-2">
-              <code class="text-[11px] text-slate-400 truncate">{{.Nav.LangfuseURL}}</code>
-              <svg class="w-4 h-4 flex-shrink-0 text-slate-300 group-hover:text-rose-500 transition-colors" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M10 6H6a2 2 0 00-2 2v10a2 2 0 002 2h10a2 2 0 002-2v-4M14 4h6m0 0v6m0-6L10 14"></path>
-              </svg>
-            </div>
-          </a>
-          {{end}}
-
         </div>
       </section>
       {{end}}
