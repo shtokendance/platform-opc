@@ -218,6 +218,20 @@ func TestRenderNavPage_CustomItemsOverride(t *testing.T) {
 	}
 }
 
+func TestAdminUsesOPCBrand(t *testing.T) {
+	content, err := web.AdminFS.ReadFile("admin.html")
+	if err != nil {
+		t.Fatalf("read embedded admin.html: %v", err)
+	}
+	page := string(content)
+	if !strings.Contains(page, ">OPC系统配置后台</div>") {
+		t.Errorf("admin.html should use the OPC system configuration brand")
+	}
+	if strings.Contains(page, ">WeKnora</div>") {
+		t.Errorf("admin.html should not use the legacy WeKnora brand")
+	}
+}
+
 func TestSystemNavigationIsInWorkspaceSection(t *testing.T) {
 	for _, name := range []string{"admin.html", "deploy_admin.html", "workopc_admin.html", "nav.html"} {
 		t.Run(name, func(t *testing.T) {
