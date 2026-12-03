@@ -217,3 +217,27 @@ func TestRenderNavPage_CustomItemsOverride(t *testing.T) {
 		t.Errorf("custom items should replace default cards")
 	}
 }
+
+func TestSystemNavigationIsInWorkspaceSection(t *testing.T) {
+	for _, name := range []string{"admin.html", "deploy_admin.html", "workopc_admin.html", "nav.html"} {
+		t.Run(name, func(t *testing.T) {
+			content, err := web.AdminFS.ReadFile(name)
+			if err != nil {
+				t.Fatalf("read embedded %s: %v", name, err)
+			}
+			page := string(content)
+			if got := strings.Count(page, `href="/admin/nav"`); got != 1 {
+				t.Fatalf("system navigation links = %d, want 1", got)
+			}
+			workspace := strings.Index(page, ">工作台</h2>")
+			governance := strings.Index(page, ">部署治理</h2>")
+			navigation := strings.Index(page, `href="/admin/nav"`)
+			if workspace < 0 || governance < 0 || navigation < workspace || navigation > governance {
+				t.Errorf("system navigation should be between 工作台 and 部署治理")
+			}
+			if strings.Contains(page, ">其他</h2>") {
+				t.Errorf("legacy bottom navigation section is still present")
+			}
+		})
+	}
+}
