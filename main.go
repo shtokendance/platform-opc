@@ -530,7 +530,7 @@ func effectiveNavConfig(cfg *config.Config) config.NavConfig {
 	nav.DeployPath = resolveNavField(nav.DeployPath, "/admin/deploy")
 	nav.KnowledgeURL = resolveNavField(nav.KnowledgeURL, base+"/")
 	nav.CodeOPCURL = resolveNavField(nav.CodeOPCURL, "")
-	nav.LangfuseURL = resolveNavField(nav.LangfuseURL, "https://langfuse.tokendance.sh/")
+	nav.LangfuseURL = resolveNavField(nav.LangfuseURL, "")
 	return nav
 }
 

@@ -85,20 +85,19 @@ func TestRenderNavPage_PartialOverridesKeepDefaults(t *testing.T) {
 		`href="https://opc-mcp-admin.benlai.com"`,
 		`href="https://custom-knowledge.example.com"`,
 		`href="/admin/deploy"`,
-		`href="https://langfuse.tokendance.sh/"`,
 	} {
 		if !strings.Contains(page, want) {
 			t.Errorf("rendered page missing %s", want)
 		}
+	}
+	if strings.Contains(page, "Langfuse") || strings.Contains(page, "可观测性") {
+		t.Errorf("unconfigured Langfuse should not be rendered")
 	}
 	if got := strings.Count(page, `href="https://opc-mcp-admin.benlai.com"`); got != 2 {
 		t.Errorf("MCP admin and gateway links = %d, want 2", got)
 	}
 	if !strings.Contains(page, `border-indigo-200">5<`) {
 		t.Errorf("platform count badge not rendered as 5")
-	}
-	if !strings.Contains(page, `border-rose-200">1<`) {
-		t.Errorf("observability count badge not rendered as 1")
 	}
 }
 
@@ -118,16 +117,17 @@ func TestRenderNavPage_NoneConfiguredUsesDefaultsAndUnifiedLayout(t *testing.T) 
 		"系统导航",
 		"同步控制台",
 		"平台组件",
-		"可观测性",
 		`href="https://opc-litellm.benlai.com"`,
 		`href="https://opc-mcp-admin.benlai.com"`,
 		`href="/admin/deploy"`,
 		`href="https://shtokendance.benlai.com/"`,
-		`href="https://langfuse.tokendance.sh/"`,
 	} {
 		if !strings.Contains(page, want) {
 			t.Errorf("default nav page missing %q", want)
 		}
+	}
+	if strings.Contains(page, "Langfuse") || strings.Contains(page, "可观测性") || strings.Contains(page, "langfuse.tokendance.sh") {
+		t.Errorf("default nav page should not render Langfuse")
 	}
 	if !strings.Contains(page, "<aside") || !strings.Contains(page, "部署治理") {
 		t.Errorf("nav.html should use the unified left navigation")
