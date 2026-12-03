@@ -277,3 +277,103 @@ func TestAppAdminsAuthorizationLifecycle(t *testing.T) {
 		t.Fatalf("expected app_admins cascade deleted with app, got %d rows", len(remaining))
 	}
 }
+
+func TestDraftAppVisibleAndManageableByDelegatedAdmin(t *testing.T) {
+	_, s, _ := setupKnowledgeEnv(t, newFakeKnowledge())
+	if err := s.DeployDB().AutoMigrate(
+		&model.AppRuntimeOperation{},
+		&model.DeployedApp{},
+		&model.AppDeploymentVersion{},
+		&model.AppDeliveryRevision{},
+		&model.AppVolumeBackup{},
+		&model.AppAdmin{},
+	); err != nil {
+		t.Fatal(err)
+	}
+
+	alice := insertIdentityLink(t, s, "draft-admin-alice", "ku-alice")
+	bob := insertIdentityLink(t, s, "draft-admin-bob", "ku-bob")
+	now := time.Now()
+	for _, u := range []model.WeKnoraUser{
+		{ID: "ku-alice", Username: "Alice", Email: "alice@example.com", PasswordHash: "x", TenantID: 10001, IsActive: true, Preferences: "{}", CreatedAt: now, UpdatedAt: now},
+		{ID: "ku-bob", Username: "Bob", Email: "bob@example.com", PasswordHash: "x", TenantID: 10001, IsActive: true, Preferences: "{}", CreatedAt: now, UpdatedAt: now},
+	} {
+		if err := s.DB().Create(&u).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	aliceOwner := enterpriseAppOwner(alice.OrganizationID, alice.ImmutableSubject)
+	bobOwner := enterpriseAppOwner(bob.OrganizationID, bob.ImmutableSubject)
+	if err := s.DeployDB().Create(&model.DeployedApp{
+		ID:                uuid.New(),
+		Slug:              "draft-app",
+		Name:              "草稿应用",
+		AppURL:            "http://draft-app.apps.opc.intra",
+		Status:            model.AppStatusDraft,
+		AppConfigJSON:     "[]",
+		ResourceIDsJSON:   "[]",
+		StorageMountsJSON: "[]",
+		CreatedBy:         aliceOwner,
+		ReservationID:     uuid.NewString(),
+	}).Error; err != nil {
+		t.Fatal(err)
+	}
+
+	h := NewHandler(&config.Config{
+		Auth:  config.AuthConfig{Key: testAuthKey},
+		Admin: config.AdminConfig{Key: string(testAdminSecret)},
+	}, nil, nil, nil, nil, s)
+
+	r := gin.New()
+	h.RegisterEnterpriseApps(r.Group("/integration/v1"))
+	adminAPI := r.Group("/admin/api", adminauth.RequireAdmin(adminauth.MiddlewareConfig{
+		Secret:         testAdminSecret,
+		AllowedOrigins: []string{"https://admin.example.com"},
+		Audit:          s.InsertAuditEvent,
+	}))
+	adminAPI.POST("/deploy/apps/:slug/admins", h.AdminUpdateAppAdmin)
+
+	bobHeaders := platformAccessHeaders(t, s, bob.ID)
+	adminToken := mustAdminToken(t, "root-admin", adminauth.RoleSystemAdmin, 0)
+
+	doUserReq := func(method, path string, headers map[string]string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, path, nil)
+		for k, v := range headers {
+			req.Header.Set(k, v)
+		}
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, req)
+		return w
+	}
+
+	if w := doUserReq("GET", "/integration/v1/apps", bobHeaders); w.Code != http.StatusOK || strings.Contains(w.Body.String(), `"slug":"draft-app"`) {
+		t.Fatalf("expected draft-app hidden from non-admin Bob in list, got %d %s", w.Code, w.Body.String())
+	}
+	if w := doUserReq("GET", "/integration/v1/apps/draft-app", bobHeaders); w.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 for non-admin Bob on draft-app detail, got %d %s", w.Code, w.Body.String())
+	}
+
+	if w := doAuthzRequest(t, r, http.MethodPost, "/admin/api/deploy/apps/draft-app/admins", adminToken, "", `{"user_id":"ku-bob","action":"add"}`); w.Code != http.StatusOK {
+		t.Fatalf("expected 200 granting admin on draft-app, got %d %s", w.Code, w.Body.String())
+	}
+
+	if w := doUserReq("GET", "/integration/v1/apps", bobHeaders); w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"slug":"draft-app"`) || !strings.Contains(w.Body.String(), `"can_manage":true`) {
+		t.Fatalf("expected draft-app visible with can_manage:true for admin Bob in list, got %d %s", w.Code, w.Body.String())
+	}
+	if w := doUserReq("GET", "/integration/v1/apps/draft-app", bobHeaders); w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"can_manage":true`) {
+		t.Fatalf("expected draft-app visible with can_manage:true for admin Bob in detail, got %d %s", w.Code, w.Body.String())
+	}
+
+	draftApp, err := s.GetAppBySlug(context.Background(), "draft-app")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	c.Request = httptest.NewRequest(http.MethodPost, "/", nil)
+	c.Set(appOwnerKey, bobOwner)
+	if !h.allowFirstDeploymentRetry(c, draftApp) {
+		t.Fatalf("expected allowFirstDeploymentRetry to allow delegated admin taking over draft app, got %d %s", rec.Code, rec.Body.String())
+	}
+}

@@ -281,7 +281,7 @@ func (h *Handler) firstDeploymentRetryApp(c *gin.Context, slug, id string) *mode
 }
 
 func (h *Handler) allowFirstDeploymentRetry(c *gin.Context, app *model.DeployedApp) bool {
-	if app.CurrentVersion != 0 || app.Status != model.AppStatusFailed {
+	if app.CurrentVersion != 0 || (app.Status != model.AppStatusFailed && app.Status != model.AppStatusDraft) {
 		writeErrorEnvelope(c, http.StatusConflict, "APP_CHANGED", "应用已变化，请刷新后重新部署")
 		return false
 	}
@@ -1497,11 +1497,11 @@ func (h *Handler) appVisibleTo(ctx context.Context, app model.DeployedApp, owner
 	if owner == "" || app.CurrentVersion > 0 || app.CreatedBy == owner {
 		return true
 	}
-	if app.Status == model.AppStatusDraft {
-		return false
-	}
 	admin, err := h.storage.IsAppAdmin(ctx, app.Slug, owner)
-	return err == nil && admin
+	if err == nil && admin {
+		return true
+	}
+	return false
 }
 
 // GetAppLogs GET /api/v1/apps/:slug/logs 获取应用在服务端的容器实时运行日志与构建日志
