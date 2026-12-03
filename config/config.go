@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/url"
 	"os"
+	"regexp"
 	"strconv"
 	"strings"
 
@@ -195,11 +196,20 @@ type DatabaseConfig struct {
 	SSLMode  string `yaml:"sslmode"`
 }
 
-// SyncConfig 历史遗留展示字段（管理后台大盘）。cron 定时同步已按 INT-130/BND-130 移除，
-// 本组配置不再驱动任何同步行为；新部署不要配置（见 config.example.yaml）。
+// SyncConfig configures user sync. The cron fields are retained for the legacy admin display.
 type SyncConfig struct {
-	EnableCron   bool   `yaml:"enable_cron"`
-	CronSchedule string `yaml:"cron_schedule"`
+	EnableCron          bool   `yaml:"enable_cron"`
+	CronSchedule        string `yaml:"cron_schedule"`
+	FallbackEmailDomain string `yaml:"fallback_email_domain"`
+}
+
+var fallbackEmailDomainPattern = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$`)
+
+func (c SyncConfig) EffectiveFallbackEmailDomain() string {
+	if c.FallbackEmailDomain != "" {
+		return c.FallbackEmailDomain
+	}
+	return "benlai.com"
 }
 
 func LoadConfig(path string) (*Config, error) {
@@ -212,6 +222,15 @@ func LoadConfig(path string) (*Config, error) {
 	if err := yaml.Unmarshal(data, &cfg); err != nil {
 		return nil, fmt.Errorf("parse config yaml: %w", err)
 	}
+
+	if value := strings.TrimSpace(os.Getenv("SYNC_FALLBACK_EMAIL_DOMAIN")); value != "" {
+		cfg.Sync.FallbackEmailDomain = value
+	}
+	domain := strings.ToLower(strings.TrimSpace(cfg.Sync.FallbackEmailDomain))
+	if domain != "" && (len(domain) > 253 || !fallbackEmailDomainPattern.MatchString(domain)) {
+		return nil, fmt.Errorf("sync.fallback_email_domain or SYNC_FALLBACK_EMAIL_DOMAIN must be a valid email domain")
+	}
+	cfg.Sync.FallbackEmailDomain = domain
 
 	if cfg.GraphQL.Endpoint == "" {
 		cfg.GraphQL.Endpoint = "http://omni-router.benlai.com/graphql"

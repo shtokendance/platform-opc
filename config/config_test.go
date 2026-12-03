@@ -6,6 +6,38 @@ import (
 	"testing"
 )
 
+func TestLoadConfig_FallbackEmailDomain(t *testing.T) {
+	for _, tc := range []struct {
+		name, yaml, env, want string
+	}{
+		{"default", "", "", "benlai.com"},
+		{"yaml", "sync:\n  fallback_email_domain: customer.example\n", "", "customer.example"},
+		{"env overrides yaml", "sync:\n  fallback_email_domain: customer.example\n", " COMPANY.EXAMPLE ", "company.example"},
+		{"invalid env", "", "https://customer.example", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("SYNC_FALLBACK_EMAIL_DOMAIN", tc.env)
+			path := filepath.Join(t.TempDir(), "config.yaml")
+			if err := os.WriteFile(path, []byte(tc.yaml), 0600); err != nil {
+				t.Fatal(err)
+			}
+			cfg, err := LoadConfig(path)
+			if tc.want == "" {
+				if err == nil {
+					t.Fatal("expected invalid email domain to be rejected")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := cfg.Sync.EffectiveFallbackEmailDomain(); got != tc.want {
+				t.Fatalf("fallback email domain = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestLoadConfig_SystemAESKey(t *testing.T) {
 	tempDir := t.TempDir()
 	yamlContent := `

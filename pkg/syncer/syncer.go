@@ -263,7 +263,7 @@ func (s *Syncer) SyncUserAndMemberships(ctx context.Context, u *accountcenter.Sy
 	phone := strings.TrimSpace(u.Mobile)
 	email := strings.TrimSpace(u.Email)
 	if email == "" && phone != "" {
-		email = fmt.Sprintf("%s@benlai.com", phone)
+		email = phone + "@" + s.cfg.Sync.EffectiveFallbackEmailDomain()
 	}
 	if email == "" && u.UnionNo != "" {
 		email = fmt.Sprintf("%s@wecom.local", strings.ToLower(u.UnionNo))
