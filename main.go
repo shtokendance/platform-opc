@@ -464,16 +464,51 @@ func main() {
 	log.Println("[Main] 服务已安全退出。")
 }
 
-// navPageView 是 /admin/nav 模板的渲染数据：导航入口配置加上按可见卡片
-// 计算的分组计数（URL 为空的卡片不渲染，不计数）。
-type navPageView struct {
-	Nav                config.NavConfig
-	PlatformCount      int
-	ObservabilityCount int
+type navCardView struct {
+	Title       string
+	Description string
+	URL         string
+	Icon        string
+	Badge       string
+	BadgeClass  string
+	CardBorder  string
+	IconBg      string
+	TitleHover  string
+	ArrowHover  string
+	NewTab      bool
 }
 
-// effectiveNavConfig 为 /admin/nav 解析有效导航入口：优先使用显式配置的 admin.nav / NAV_*；
-// LiteLLM 与 MCP 默认使用独立域，其余未配置项按 server.external_base_url（或历史默认主域名）兜底。
+type navGroupView struct {
+	Name       string
+	BadgeClass string
+	Items      []navCardView
+}
+
+type navPageView struct {
+	Nav    config.NavConfig
+	Groups []navGroupView
+}
+
+func isNavDisabled(raw string) bool {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "off", "none", "disabled", "-":
+		return true
+	default:
+		return false
+	}
+}
+
+func resolveNavField(raw, fallback string) string {
+	trimmed := strings.TrimSpace(raw)
+	if isNavDisabled(trimmed) {
+		return ""
+	}
+	if trimmed == "" {
+		return fallback
+	}
+	return trimmed
+}
+
 func effectiveNavConfig(cfg *config.Config) config.NavConfig {
 	var nav config.NavConfig
 	var base string
@@ -484,48 +519,122 @@ func effectiveNavConfig(cfg *config.Config) config.NavConfig {
 	if base == "" {
 		base = "https://shtokendance.benlai.com"
 	}
-	if strings.TrimSpace(nav.LLMGatewayURL) == "" {
-		nav.LLMGatewayURL = "https://opc-litellm.benlai.com"
+	if strings.TrimSpace(nav.EnvLabel) == "" {
+		nav.EnvLabel = "生产"
+	} else {
+		nav.EnvLabel = strings.TrimSpace(nav.EnvLabel)
 	}
-	if strings.TrimSpace(nav.MCPAdminURL) == "" {
-		nav.MCPAdminURL = "https://opc-mcp-admin.benlai.com"
-	}
-	if strings.TrimSpace(nav.MCPGatewayURL) == "" {
-		nav.MCPGatewayURL = "https://opc-mcp-admin.benlai.com"
-	}
-	if strings.TrimSpace(nav.DeployPath) == "" {
-		nav.DeployPath = "/admin/deploy"
-	}
-	if strings.TrimSpace(nav.KnowledgeURL) == "" {
-		nav.KnowledgeURL = base + "/"
-	}
-	if strings.TrimSpace(nav.LangfuseURL) == "" {
-		nav.LangfuseURL = "https://langfuse.tokendance.sh/"
-	}
+	nav.LLMGatewayURL = resolveNavField(nav.LLMGatewayURL, "https://opc-litellm.benlai.com")
+	nav.MCPAdminURL = resolveNavField(nav.MCPAdminURL, "https://opc-mcp-admin.benlai.com")
+	nav.MCPGatewayURL = resolveNavField(nav.MCPGatewayURL, "https://opc-mcp-admin.benlai.com")
+	nav.DeployPath = resolveNavField(nav.DeployPath, "/admin/deploy")
+	nav.KnowledgeURL = resolveNavField(nav.KnowledgeURL, base+"/")
+	nav.CodeOPCURL = resolveNavField(nav.CodeOPCURL, "")
+	nav.LangfuseURL = resolveNavField(nav.LangfuseURL, "https://langfuse.tokendance.sh/")
 	return nav
 }
 
-// renderNavPage 用当前配置渲染系统导航页；未显式配置 admin.nav 的入口使用兜底默认地址。
+func navColorClasses(color string) (cardBorder, iconBg, titleHover, arrowHover string) {
+	switch strings.ToLower(strings.TrimSpace(color)) {
+	case "emerald":
+		return "hover:border-emerald-300", "bg-emerald-50", "group-hover:text-emerald-700", "group-hover:text-emerald-500"
+	case "sky":
+		return "hover:border-sky-300", "bg-sky-50", "group-hover:text-sky-700", "group-hover:text-sky-500"
+	case "amber":
+		return "hover:border-amber-300", "bg-amber-50", "group-hover:text-amber-700", "group-hover:text-amber-500"
+	case "rose":
+		return "hover:border-rose-300", "bg-rose-50", "group-hover:text-rose-700", "group-hover:text-rose-500"
+	case "violet":
+		return "hover:border-violet-300", "bg-violet-50", "group-hover:text-violet-700", "group-hover:text-violet-500"
+	default:
+		return "hover:border-indigo-300", "bg-indigo-50", "group-hover:text-indigo-700", "group-hover:text-indigo-500"
+	}
+}
+
+func toNavCardView(item config.NavItemConfig, defaultEnvLabel string) navCardView {
+	cardBorder, iconBg, titleHover, arrowHover := navColorClasses(item.Color)
+	badge := strings.TrimSpace(item.Badge)
+	if badge == "" {
+		badge = defaultEnvLabel
+	}
+	badgeClass := "text-slate-500 bg-slate-100 border-slate-200"
+	if badge == "deploy-opc" {
+		badgeClass = "text-emerald-700 bg-emerald-50 border-emerald-200"
+	}
+	icon := strings.TrimSpace(item.Icon)
+	if icon == "" {
+		icon = "🔗"
+	}
+	newTab := strings.HasPrefix(item.URL, "http://") || strings.HasPrefix(item.URL, "https://")
+	if item.NewTab != nil {
+		newTab = *item.NewTab
+	}
+	return navCardView{
+		Title:       item.Title,
+		Description: item.Description,
+		URL:         item.URL,
+		Icon:        icon,
+		Badge:       badge,
+		BadgeClass:  badgeClass,
+		CardBorder:  cardBorder,
+		IconBg:      iconBg,
+		TitleHover:  titleHover,
+		ArrowHover:  arrowHover,
+		NewTab:      newTab,
+	}
+}
+
+func buildNavGroups(nav config.NavConfig) []navGroupView {
+	items := nav.Items
+	if len(items) == 0 {
+		items = []config.NavItemConfig{
+			{Group: "平台组件", Title: "LLM Gateway Admin", Description: "llm-gateway 管理台：模型接入、路由与密钥配置", URL: nav.LLMGatewayURL, Icon: "🧠", Color: "indigo"},
+			{Group: "平台组件", Title: "MCP Admin", Description: "mcp-admin 管理台：MCP 服务与工具注册发布管理", URL: nav.MCPAdminURL, Icon: "🛠️", Color: "emerald"},
+			{Group: "平台组件", Title: "MCP Gateway", Description: "mcp-gateway 服务网关：MCP 协议对外访问入口", URL: nav.MCPGatewayURL, Icon: "🔌", Color: "sky"},
+			{Group: "平台组件", Title: "Deploy-OPC 资源与部署治理", Description: "应用信息与 Dockerfile 管理、基础服务资源配置、Dockerfile 语言模板库", URL: nav.DeployPath, Icon: "🚀", Badge: "deploy-opc", Color: "emerald"},
+			{Group: "平台组件", Title: "Knowledge OPC", Description: "knowledage-opc 知识库平台主站：空间与文档管理", URL: nav.KnowledgeURL, Icon: "📚", Color: "amber"},
+			{Group: "平台组件", Title: "CodeOPC", Description: "code-opc 云端编码与任务协同工作台", URL: nav.CodeOPCURL, Icon: "💻", Color: "violet"},
+			{Group: "可观测性", Title: "Langfuse", Description: "LLM 可观测平台：调用追踪、评测与成本分析", URL: nav.LangfuseURL, Icon: "📈", Color: "rose"},
+		}
+	}
+
+	groupOrder := make([]string, 0, 4)
+	groupMap := make(map[string]*navGroupView)
+	for _, item := range items {
+		urlStr := strings.TrimSpace(item.URL)
+		if urlStr == "" || isNavDisabled(urlStr) {
+			continue
+		}
+		item.URL = urlStr
+		groupName := strings.TrimSpace(item.Group)
+		if groupName == "" {
+			groupName = "平台组件"
+		}
+		grp, exists := groupMap[groupName]
+		if !exists {
+			badgeClass := "bg-indigo-100 text-indigo-700 border-indigo-200"
+			if groupName == "可观测性" {
+				badgeClass = "bg-rose-100 text-rose-700 border-rose-200"
+			}
+			grp = &navGroupView{Name: groupName, BadgeClass: badgeClass}
+			groupMap[groupName] = grp
+			groupOrder = append(groupOrder, groupName)
+		}
+		grp.Items = append(grp.Items, toNavCardView(item, nav.EnvLabel))
+	}
+
+	groups := make([]navGroupView, 0, len(groupOrder))
+	for _, name := range groupOrder {
+		groups = append(groups, *groupMap[name])
+	}
+	return groups
+}
+
 func renderNavPage(tmpl *template.Template, cfg *config.Config) ([]byte, error) {
 	nav := effectiveNavConfig(cfg)
-	view := navPageView{Nav: nav}
-	if nav.LLMGatewayURL != "" {
-		view.PlatformCount++
-	}
-	if nav.MCPAdminURL != "" {
-		view.PlatformCount++
-	}
-	if nav.MCPGatewayURL != "" {
-		view.PlatformCount++
-	}
-	if nav.KnowledgeURL != "" {
-		view.PlatformCount++
-	}
-	if nav.DeployPath != "" {
-		view.PlatformCount++
-	}
-	if nav.LangfuseURL != "" {
-		view.ObservabilityCount++
+	view := navPageView{
+		Nav:    nav,
+		Groups: buildNavGroups(nav),
 	}
 	var buf bytes.Buffer
 	if err := tmpl.Execute(&buf, view); err != nil {

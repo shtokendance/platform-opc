@@ -1,6 +1,7 @@
 package config
 
 import (
+	"encoding/json"
 	"fmt"
 	"log"
 	"net"
@@ -126,13 +127,27 @@ type AdminConfig struct {
 // NavConfig /admin/nav 系统导航页各子系统入口配置。
 // 任一入口地址为空时对应卡片不渲染；LLM/MCP/Knowledge/Langfuse 为完整外链，
 // DeployPath 为本服务内相对路径。
+type NavItemConfig struct {
+	Group       string `yaml:"group" json:"group"`
+	Title       string `yaml:"title" json:"title"`
+	Description string `yaml:"description" json:"description"`
+	URL         string `yaml:"url" json:"url"`
+	Icon        string `yaml:"icon" json:"icon"`
+	Badge       string `yaml:"badge" json:"badge"`
+	Color       string `yaml:"color" json:"color"`
+	NewTab      *bool  `yaml:"new_tab,omitempty" json:"new_tab,omitempty"`
+}
+
 type NavConfig struct {
-	LLMGatewayURL string `yaml:"llm_gateway_url"`
-	MCPAdminURL   string `yaml:"mcp_admin_url"`
-	MCPGatewayURL string `yaml:"mcp_gateway_url"`
-	KnowledgeURL  string `yaml:"knowledge_url"`
-	LangfuseURL   string `yaml:"langfuse_url"`
-	DeployPath    string `yaml:"deploy_path"`
+	EnvLabel      string          `yaml:"env_label"`
+	LLMGatewayURL string          `yaml:"llm_gateway_url"`
+	MCPAdminURL   string          `yaml:"mcp_admin_url"`
+	MCPGatewayURL string          `yaml:"mcp_gateway_url"`
+	KnowledgeURL  string          `yaml:"knowledge_url"`
+	LangfuseURL   string          `yaml:"langfuse_url"`
+	DeployPath    string          `yaml:"deploy_path"`
+	CodeOPCURL    string          `yaml:"code_opc_url"`
+	Items         []NavItemConfig `yaml:"items"`
 }
 
 type GraphQLConfig struct {
@@ -326,6 +341,19 @@ func LoadConfig(path string) (*Config, error) {
 	}
 	if envNavDeploy := os.Getenv("NAV_DEPLOY_PATH"); envNavDeploy != "" {
 		cfg.Admin.Nav.DeployPath = envNavDeploy
+	}
+	if envNavCodeOPC := os.Getenv("NAV_CODE_OPC_URL"); envNavCodeOPC != "" {
+		cfg.Admin.Nav.CodeOPCURL = envNavCodeOPC
+	}
+	if envNavEnvLabel := os.Getenv("NAV_ENV_LABEL"); envNavEnvLabel != "" {
+		cfg.Admin.Nav.EnvLabel = envNavEnvLabel
+	}
+	if envNavItems := strings.TrimSpace(os.Getenv("NAV_ITEMS_JSON")); envNavItems != "" {
+		var items []NavItemConfig
+		if err := json.Unmarshal([]byte(envNavItems), &items); err != nil {
+			return nil, fmt.Errorf("NAV_ITEMS_JSON must be valid JSON: %w", err)
+		}
+		cfg.Admin.Nav.Items = items
 	}
 	if envAuthKey := os.Getenv("PLATFORM_AUTH_KEY"); envAuthKey != "" {
 		cfg.Auth.Key = envAuthKey
