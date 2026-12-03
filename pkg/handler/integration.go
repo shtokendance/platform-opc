@@ -467,10 +467,7 @@ func (h *IntegrationHandler) issueWorkTokens(c *gin.Context, ctx context.Context
 	// 区并初始化上下文（fake 平台一贯带这些字段，真平台此前漏发）。
 	// 真实姓名/邮箱取自 knowledge 用户行（与 code-exchange 同一来源），
 	// work 客户端据此在企业区展示企业身份；解析失败留空串。
-	email, displayName := "", ""
-	if ku, uerr := kbridge.NewWeKnoraStore(h.storage).GetUserByID(ctx, link.KnowledgeUserID); uerr == nil && ku != nil {
-		email, displayName = ku.Email, ku.Username
-	}
+	email, displayName, wecomID := h.resolveKnowledgeUserProfile(ctx, link.KnowledgeUserID)
 	tenantSet := make(map[string]struct{}, len(ents))
 	capSet := make(map[string]struct{}, len(ents))
 	authzVersion := int64(0)
@@ -520,6 +517,7 @@ func (h *IntegrationHandler) issueWorkTokens(c *gin.Context, ctx context.Context
 		"capabilities":  capabilities,
 		"email":         email,
 		"name":          displayName,
+		"wecom_id":      wecomID,
 		"tenant":        tenant,
 		"tenants":       tenants,
 	})
@@ -679,10 +677,7 @@ func (h *IntegrationHandler) rotateRefresh(c *gin.Context, ctx context.Context, 
 		"subject":    sub,
 	}, c)
 
-	email, displayName := "", ""
-	if ku, uerr := kbridge.NewWeKnoraStore(h.storage).GetUserByID(ctx, link.KnowledgeUserID); uerr == nil && ku != nil {
-		email, displayName = ku.Email, ku.Username
-	}
+	email, displayName, wecomID := h.resolveKnowledgeUserProfile(ctx, link.KnowledgeUserID)
 	tenantSet := make(map[string]struct{}, len(ents))
 	capSet := make(map[string]struct{}, len(ents))
 	authzVersion := session.AuthzVersion
@@ -723,6 +718,7 @@ func (h *IntegrationHandler) rotateRefresh(c *gin.Context, ctx context.Context, 
 		"capabilities":  capabilities,
 		"email":         email,
 		"name":          displayName,
+		"wecom_id":      wecomID,
 		"tenant":        tenant,
 		"tenants":       tenants,
 	})
@@ -888,14 +884,37 @@ func (h *IntegrationHandler) Session(c *gin.Context) {
 		"session_id": sid,
 	}, c)
 
+	_, _, wecomID := h.resolveKnowledgeUserProfile(ctx, link.KnowledgeUserID)
+
 	c.JSON(http.StatusOK, gin.H{
 		"identity_link_id": link.ID,
 		"subject":          link.ImmutableSubject,
+		"wecom_id":         wecomID,
 		"spaces":           spaces,
 		"spaces_detail":    h.resolveSpacesDetail(ctx, spaces),
 		"authz_version":    authzVersion,
 		"capabilities":     capabilities,
 	})
+}
+
+func (h *IntegrationHandler) resolveKnowledgeUserProfile(ctx context.Context, knowledgeUserID string) (string, string, string) {
+	if strings.TrimSpace(knowledgeUserID) == "" {
+		return "", "", ""
+	}
+	ku, err := kbridge.NewWeKnoraStore(h.storage).GetUserByID(ctx, knowledgeUserID)
+	if err != nil || ku == nil {
+		return "", "", ""
+	}
+	wecomID := ""
+	if strings.TrimSpace(ku.Preferences) != "" {
+		var prefs map[string]interface{}
+		if json.Unmarshal([]byte(ku.Preferences), &prefs) == nil {
+			if v, ok := prefs["wecom_userid"].(string); ok {
+				wecomID = strings.TrimSpace(v)
+			}
+		}
+	}
+	return ku.Email, ku.Username, wecomID
 }
 
 // ---------- POST /integration/v1/auth/code-exchange ----------
@@ -979,10 +998,7 @@ func (h *IntegrationHandler) CodeExchange(c *gin.Context) {
 	// 真实姓名/邮箱取自 knowledge 用户行（identity link 的供给目标），
 	// 让 code 后端把占位 enterprise-<subject>@platform.local 换成企业身份
 	// 展示；解析失败留空，客户端回退占位值，不阻断兑换。
-	email, displayName := "", ""
-	if ku, uerr := kbridge.NewWeKnoraStore(h.storage).GetUserByID(ctx, link.KnowledgeUserID); uerr == nil && ku != nil {
-		email, displayName = ku.Email, ku.Username
-	}
+	email, displayName, _ := h.resolveKnowledgeUserProfile(ctx, link.KnowledgeUserID)
 	ents, err := authz.EffectiveSpaceEntitlements(ctx, h.storage, link)
 	if errors.Is(err, authz.ErrIdentityDisabled) {
 		h.deny(c, http.StatusForbidden, errCodeSubjectNotProv, "subject identity is disabled", svcClaims.Subject, nil)

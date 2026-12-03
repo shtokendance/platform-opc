@@ -221,6 +221,7 @@ func main() {
 		adminAPI.POST("/spaces/:id/admins", h.AdminUpdateSpaceAdmin)
 		adminAPI.GET("/root-config", h.AdminGetRootConfig)
 		adminAPI.PUT("/root-config/models", h.AdminUpdateRootModels)
+		adminAPI.POST("/root-config/models/test-connection", h.AdminTestRootModelConnection)
 		adminAPI.PUT("/root-config/storage", h.AdminUpdateRootStorage)
 		adminAPI.GET("/root-config/sandbox", h.AdminGetRootSandbox)
 		adminAPI.PUT("/root-config/sandbox", h.AdminUpdateRootSandbox)

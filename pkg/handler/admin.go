@@ -10,6 +10,7 @@ import (
 
 	"weknora-tokendance/pkg/adminauth"
 	"weknora-tokendance/pkg/model"
+	"weknora-tokendance/pkg/storage"
 	"weknora-tokendance/pkg/syncservice"
 
 	"github.com/gin-gonic/gin"
@@ -231,10 +232,30 @@ func (h *Handler) AdminUpdateRootModels(c *gin.Context) {
 		return
 	}
 
+	for _, m := range req.Models {
+		if m.Deleted || m.AllowedApps == nil {
+			continue
+		}
+		if _, err := storage.NormalizeAllowedApps(*m.AllowedApps); err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"code": -1, "message": err.Error()})
+			return
+		}
+	}
+
+	ctx := c.Request.Context()
 	rootID := h.getRootTenantID()
 	aesKey := h.getAESKey()
 
-	if err := h.storage.UpdateRootModels(c.Request.Context(), rootID, req.Models, aesKey); err != nil {
+	if err := h.storage.UpdateRootModels(ctx, rootID, req.Models, aesKey); err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"code": -1, "message": err.Error()})
+		return
+	}
+
+	actor := "admin"
+	if claims, ok := adminauth.GetClaims(c); ok && claims.Subject != "" {
+		actor = claims.Subject
+	}
+	if err := h.storage.UpsertModelAppPolicies(ctx, rootID, req.Models, actor); err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"code": -1, "message": err.Error()})
 		return
 	}

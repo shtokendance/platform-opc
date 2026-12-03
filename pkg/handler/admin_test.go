@@ -61,7 +61,7 @@ func setupTestHandler(t *testing.T, rootTenantID uint64) (*Handler, *gin.Engine,
 	if err != nil {
 		t.Fatalf("failed to auto migrate: %v", err)
 	}
-	if err := stateDB.AutoMigrate(&model.AuditEvent{}); err != nil {
+	if err := stateDB.AutoMigrate(&model.AuditEvent{}, &model.ModelAppPolicy{}); err != nil {
 		t.Fatalf("failed to auto migrate state db: %v", err)
 	}
 
@@ -597,4 +597,239 @@ func TestAdminHandlers_StorageErrors(t *testing.T) {
 			t.Errorf("expected 500, got %d", w.Code)
 		}
 	})
+}
+
+func TestAdminTestRootModelConnection(t *testing.T) {
+	t.Run("KnowledgeQA Embedding Rerank and auth error", func(t *testing.T) {
+		var lastAuth string
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			lastAuth = r.Header.Get("Authorization")
+			w.Header().Set("Content-Type", "application/json")
+			if lastAuth == "Bearer bad-key" {
+				w.WriteHeader(http.StatusUnauthorized)
+				_, _ = w.Write([]byte(`{"error":{"message":"invalid key"}}`))
+				return
+			}
+			switch r.URL.Path {
+			case "/v1/chat/completions":
+				_, _ = w.Write([]byte(`{"model":"GLM-5.4","choices":[{"message":{"content":"ok"}}]}`))
+			case "/v1/embeddings":
+				_, _ = w.Write([]byte(`{"data":[{"embedding":[0.1,0.2,0.3]}]}`))
+			case "/v1/rerank":
+				_, _ = w.Write([]byte(`{"results":[{"index":0,"relevance_score":0.95},{"index":1,"relevance_score":0.2}]}`))
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		defer srv.Close()
+
+		h, r, _, _ := setupTestHandler(t, 10001)
+		h.cfg.Admin.Nav.LLMGatewayURL = srv.URL
+		r.POST("/admin/api/root-config/models/test-connection", h.AdminTestRootModelConnection)
+
+		cases := []struct {
+			name      string
+			reqBody   map[string]interface{}
+			wantOK    bool
+			wantModel string
+			wantDims  int
+			wantCode  string
+		}{
+			{
+				name:      "KnowledgeQA ok",
+				reqBody:   map[string]interface{}{"name": "benlai/auto", "type": "KnowledgeQA", "provider": "generic", "base_url": srv.URL + "/v1", "api_key": "sk-good"},
+				wantOK:    true,
+				wantModel: "GLM-5.4",
+			},
+			{
+				name:     "Embedding ok",
+				reqBody:  map[string]interface{}{"name": "bge-m3", "type": "Embedding", "provider": "generic", "base_url": srv.URL + "/v1", "api_key": "sk-good"},
+				wantOK:   true,
+				wantDims: 3,
+			},
+			{
+				name:    "Rerank ok",
+				reqBody: map[string]interface{}{"name": "bge-reranker", "type": "Rerank", "provider": "generic", "base_url": srv.URL + "/v1", "api_key": "sk-good"},
+				wantOK:  true,
+			},
+			{
+				name:     "Auth rejected",
+				reqBody:  map[string]interface{}{"name": "GLM-5.4", "type": "KnowledgeQA", "provider": "generic", "base_url": srv.URL + "/v1", "api_key": "bad-key"},
+				wantOK:   false,
+				wantCode: "auth_rejected",
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				b, _ := json.Marshal(tc.reqBody)
+				req, _ := http.NewRequest(http.MethodPost, "/admin/api/root-config/models/test-connection", bytes.NewBuffer(b))
+				req.Header.Set("Content-Type", "application/json")
+				w := httptest.NewRecorder()
+				r.ServeHTTP(w, withAdminAuth(t, req))
+				if w.Code != http.StatusOK {
+					t.Fatalf("status = %d, body=%s", w.Code, w.Body.String())
+				}
+				var resp struct {
+					Code int `json:"code"`
+					Data struct {
+						OK          bool   `json:"ok"`
+						RequestID   string `json:"request_id"`
+						ActualModel string `json:"actual_model"`
+						Dimensions  int    `json:"dimensions"`
+						ErrorCode   string `json:"error_code"`
+					} `json:"data"`
+				}
+				if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+					t.Fatalf("unmarshal: %v", err)
+				}
+				if resp.Data.OK != tc.wantOK || resp.Data.RequestID == "" {
+					t.Fatalf("unexpected data: %+v", resp.Data)
+				}
+				if tc.wantModel != "" && resp.Data.ActualModel != tc.wantModel {
+					t.Fatalf("actual_model = %q, want %q", resp.Data.ActualModel, tc.wantModel)
+				}
+				if tc.wantDims != 0 && resp.Data.Dimensions != tc.wantDims {
+					t.Fatalf("dimensions = %d, want %d", resp.Data.Dimensions, tc.wantDims)
+				}
+				if tc.wantCode != "" && resp.Data.ErrorCode != tc.wantCode {
+					t.Fatalf("error_code = %q, want %q", resp.Data.ErrorCode, tc.wantCode)
+				}
+			})
+		}
+	})
+
+	t.Run("Masked key reuses stored key and rejects changed host", func(t *testing.T) {
+		var seenAuth string
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			seenAuth = r.Header.Get("Authorization")
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"model":"GLM-5.4","choices":[{"message":{"content":"ok"}}]}`))
+		}))
+		defer srv.Close()
+
+		h, r, db, aesKey := setupTestHandler(t, 10001)
+		r.POST("/admin/api/root-config/models/test-connection", h.AdminTestRootModelConnection)
+
+		encKey, err := crypto.EncryptAESGCM("sk-stored-secret", aesKey)
+		if err != nil {
+			t.Fatalf("encrypt: %v", err)
+		}
+		paramsBytes, _ := json.Marshal(map[string]interface{}{
+			"base_url": srv.URL + "/v1",
+			"provider": "zhipu",
+			"api_key":  encKey,
+		})
+		if err := db.Create(&model.WeKnoraModel{
+			ID:         "m-stored-1",
+			TenantID:   10001,
+			Name:       "GLM-5.4",
+			Type:       "KnowledgeQA",
+			Status:     "active",
+			Parameters: string(paramsBytes),
+		}).Error; err != nil {
+			t.Fatalf("seed model: %v", err)
+		}
+
+		b, _ := json.Marshal(map[string]interface{}{
+			"id":       "m-stored-1",
+			"name":     "GLM-5.4",
+			"type":     "KnowledgeQA",
+			"provider": "zhipu",
+			"base_url": srv.URL + "/v1",
+			"api_key":  "sk-s****cret",
+		})
+		req, _ := http.NewRequest(http.MethodPost, "/admin/api/root-config/models/test-connection", bytes.NewBuffer(b))
+		req.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, withAdminAuth(t, req))
+		if w.Code != http.StatusOK || seenAuth != "Bearer sk-stored-secret" {
+			t.Fatalf("status=%d seenAuth=%q body=%s", w.Code, seenAuth, w.Body.String())
+		}
+
+		bChanged, _ := json.Marshal(map[string]interface{}{
+			"id":       "m-stored-1",
+			"name":     "GLM-5.4",
+			"type":     "KnowledgeQA",
+			"provider": "zhipu",
+			"base_url": "https://other-host.example.com/v1",
+			"api_key":  "sk-s****cret",
+		})
+		reqChanged, _ := http.NewRequest(http.MethodPost, "/admin/api/root-config/models/test-connection", bytes.NewBuffer(bChanged))
+		reqChanged.Header.Set("Content-Type", "application/json")
+		wChanged := httptest.NewRecorder()
+		r.ServeHTTP(wChanged, withAdminAuth(t, reqChanged))
+		if wChanged.Code != http.StatusBadRequest {
+			t.Fatalf("expected 400 when host changed with masked key, got %d body=%s", wChanged.Code, wChanged.Body.String())
+		}
+	})
+}
+
+func TestAdminRootModels_AllowedApps(t *testing.T) {
+	_, r, _, _ := setupTestHandler(t, 10001)
+
+	badBody := `{"models":[{"id":"m1","name":"GLM-5.4","type":"KnowledgeQA","allowed_apps":["unknown"]}]}`
+	reqBad, _ := http.NewRequest(http.MethodPut, "/admin/api/root-config/models", bytes.NewBufferString(badBody))
+	reqBad.Header.Set("Content-Type", "application/json")
+	wBad := httptest.NewRecorder()
+	r.ServeHTTP(wBad, withAdminAuth(t, reqBad))
+	if wBad.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for unknown app, got %d body=%s", wBad.Code, wBad.Body.String())
+	}
+
+	saveBody := `{
+		"models":[
+			{"id":"m1","name":"GLM-5.4","type":"KnowledgeQA","api_key":"sk-1","allowed_apps":["codeopc"]},
+			{"id":"m2","name":"benlai/auto","type":"KnowledgeQA","api_key":"sk-2"}
+		]
+	}`
+	reqSave, _ := http.NewRequest(http.MethodPut, "/admin/api/root-config/models", bytes.NewBufferString(saveBody))
+	reqSave.Header.Set("Content-Type", "application/json")
+	wSave := httptest.NewRecorder()
+	r.ServeHTTP(wSave, withAdminAuth(t, reqSave))
+	if wSave.Code != http.StatusOK {
+		t.Fatalf("save = %d body=%s", wSave.Code, wSave.Body.String())
+	}
+
+	reqGet, _ := http.NewRequest(http.MethodGet, "/admin/api/root-config", nil)
+	wGet := httptest.NewRecorder()
+	r.ServeHTTP(wGet, withAdminAuth(t, reqGet))
+	if wGet.Code != http.StatusOK {
+		t.Fatalf("get = %d body=%s", wGet.Code, wGet.Body.String())
+	}
+	var getResp struct {
+		Data model.RootConfigDTO `json:"data"`
+	}
+	if err := json.Unmarshal(wGet.Body.Bytes(), &getResp); err != nil {
+		t.Fatalf("unmarshal get: %v", err)
+	}
+	if len(getResp.Data.Models) != 2 {
+		t.Fatalf("expected 2 models, got %d", len(getResp.Data.Models))
+	}
+	if fmt.Sprint(getResp.Data.Models[0].AllowedApps) != "[codeopc]" {
+		t.Fatalf("m1 allowed_apps = %v, want [codeopc]", getResp.Data.Models[0].AllowedApps)
+	}
+	if fmt.Sprint(getResp.Data.Models[1].AllowedApps) != "[workopc codeopc]" {
+		t.Fatalf("m2 allowed_apps = %v, want [workopc codeopc]", getResp.Data.Models[1].AllowedApps)
+	}
+
+	disableBody := `{"models":[{"id":"m1","name":"GLM-5.4","type":"KnowledgeQA","allowed_apps":[]}]}`
+	reqDis, _ := http.NewRequest(http.MethodPut, "/admin/api/root-config/models", bytes.NewBufferString(disableBody))
+	reqDis.Header.Set("Content-Type", "application/json")
+	wDis := httptest.NewRecorder()
+	r.ServeHTTP(wDis, withAdminAuth(t, reqDis))
+	if wDis.Code != http.StatusOK {
+		t.Fatalf("save disabled = %d body=%s", wDis.Code, wDis.Body.String())
+	}
+
+	reqGet2, _ := http.NewRequest(http.MethodGet, "/admin/api/root-config", nil)
+	wGet2 := httptest.NewRecorder()
+	r.ServeHTTP(wGet2, withAdminAuth(t, reqGet2))
+	var getResp2 struct {
+		Data model.RootConfigDTO `json:"data"`
+	}
+	_ = json.Unmarshal(wGet2.Body.Bytes(), &getResp2)
+	if len(getResp2.Data.Models) != 2 || len(getResp2.Data.Models[0].AllowedApps) != 0 {
+		t.Fatalf("expected m1 allowed_apps=[], got %+v", getResp2.Data.Models)
+	}
 }

@@ -196,3 +196,107 @@ func TestLLMListRootKnowledgeQAModels(t *testing.T) {
 		t.Fatalf("expected custom public url rewrite, got %+v", customResp)
 	}
 }
+
+func TestLLMListModels_AppFilterAndWecomID(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	mainDB := openIntegrationTestSQLite(t)
+	stateDB := openIntegrationTestSQLite(t)
+	if err := mainDB.AutoMigrate(&model.WeKnoraModel{}, &model.WeKnoraUser{}); err != nil {
+		t.Fatalf("migrate main: %v", err)
+	}
+	if err := stateDB.AutoMigrate(
+		&model.IdentityLink{},
+		&model.Session{},
+		&model.AuditEvent{},
+		&model.ModelAppPolicy{},
+	); err != nil {
+		t.Fatalf("migrate state: %v", err)
+	}
+	s := storage.NewStorageWithDBs(mainDB, stateDB)
+	now := time.Now()
+	if err := mainDB.Create(&model.WeKnoraUser{
+		ID:          "ku-emp-001",
+		Username:    "张三",
+		Email:       "zhangsan@benlai.com",
+		Preferences: `{"wecom_userid":"wx-zhangsan"}`,
+	}).Error; err != nil {
+		t.Fatalf("seed user: %v", err)
+	}
+	link := &model.IdentityLink{
+		ID:               "link-emp-001",
+		ImmutableSubject: "sys-emp-001",
+		KnowledgeUserID:  "ku-emp-001",
+		Status:           "active",
+		CreatedAt:        now,
+		UpdatedAt:        now,
+	}
+	if err := stateDB.Create(link).Error; err != nil {
+		t.Fatalf("seed identity link: %v", err)
+	}
+
+	aesSecret := "0123456789abcdef0123456789abcdef"
+	cfg := &config.Config{
+		Auth:         config.AuthConfig{Key: testAuthKey},
+		WeKnora:      config.WeKnoraConfig{RootTenantID: 10001},
+		SystemAESKey: aesSecret,
+	}
+	encKey, _ := crypto.EncryptAESGCM("sk-root-shared", cfg.GetAESKey())
+	mustJSON := func(v map[string]interface{}) string {
+		b, _ := json.Marshal(v)
+		return string(b)
+	}
+	_ = mainDB.Create(&model.WeKnoraModel{
+		ID:         "m-auto",
+		TenantID:   10001,
+		Name:       "benlai/auto",
+		Type:       "KnowledgeQA",
+		Status:     "active",
+		Parameters: mustJSON(map[string]interface{}{"base_url": "http://opc-llm-gateway:4000/v1", "api_key": encKey}),
+	}).Error
+	_ = mainDB.Create(&model.WeKnoraModel{
+		ID:         "m-glm54",
+		TenantID:   10001,
+		Name:       "ZHIPU/GLM-5.4",
+		Type:       "KnowledgeQA",
+		Status:     "active",
+		Parameters: mustJSON(map[string]interface{}{"base_url": "http://opc-llm-gateway:4000/v1", "api_key": encKey}),
+	}).Error
+	_ = stateDB.Create(&model.ModelAppPolicy{ModelID: "m-auto", AllowedApps: `["workopc","codeopc"]`}).Error
+	_ = stateDB.Create(&model.ModelAppPolicy{ModelID: "m-glm54", AllowedApps: `["codeopc"]`}).Error
+
+	r := gin.New()
+	lh := NewLLMHandler(cfg, s)
+	r.GET("/integration/v1/llm/models", lh.ListModels)
+
+	headers := platformAccessHeaders(t, s, link.ID)
+	badHeaders := map[string]string{"Authorization": headers["Authorization"], "X-OPC-App": "invalid-app"}
+	if rec := doGet(t, r, "/integration/v1/llm/models", badHeaders); rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid X-OPC-App, got %d", rec.Code)
+	}
+
+	mismatchHeaders := map[string]string{"Authorization": headers["Authorization"], "X-OPC-App": "codeopc"}
+	if rec := doGet(t, r, "/integration/v1/llm/models", mismatchHeaders); rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for work token with codeopc header, got %d", rec.Code)
+	}
+
+	workHeaders := map[string]string{"Authorization": headers["Authorization"], "X-OPC-App": "workopc"}
+	rec1 := doGet(t, r, "/integration/v1/llm/models", workHeaders)
+	if rec1.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d body=%s", rec1.Code, rec1.Body.String())
+	}
+	var resp1 struct {
+		App     string `json:"app"`
+		WecomID string `json:"wecom_id"`
+		Models  []struct {
+			ModelName string `json:"model_name"`
+			APIKey    string `json:"api_key"`
+		} `json:"models"`
+	}
+	_ = json.Unmarshal(rec1.Body.Bytes(), &resp1)
+	if resp1.App != "workopc" || resp1.WecomID != "wx-zhangsan" {
+		t.Fatalf("unexpected top-level response: %+v", resp1)
+	}
+	if len(resp1.Models) != 1 || resp1.Models[0].ModelName != "benlai/auto" || resp1.Models[0].APIKey != "sk-root-shared" {
+		t.Fatalf("unexpected filtered models: %+v", resp1.Models)
+	}
+}

@@ -1362,3 +1362,55 @@ func TestOAuthCallback_CodeWeb_PlanA(t *testing.T) {
 		t.Fatalf("unexpected location: %s", loc)
 	}
 }
+
+func TestIntegrationSession_IncludesWecomID(t *testing.T) {
+	fac := newFakeAccountCenter(t)
+	wk := &fakeWecomIdentity{}
+	r, s := setupIntegrationTest(t, fac, wk)
+
+	fac.setUser("union-wecom-1", "subj-wecom-1")
+	wk.set("union-wecom-1", nil)
+	insertIdentityLink(t, s, "subj-wecom-1", "ku-wecom-1")
+	seedKnowledgeUpstreamUser(t, s, "ku-wecom-1", "10001")
+	if err := s.DB().Model(&model.WeKnoraUser{}).Where("id = ?", "ku-wecom-1").Update("preferences", `{"wecom_userid":"union-wecom-1"}`).Error; err != nil {
+		t.Fatalf("update preferences: %v", err)
+	}
+	insertEntitlement(t, s, "subj-wecom-1", "10001", "doc.read", 1, false)
+
+	const redirectURI = "http://127.0.0.1:5173/callback"
+	aw := doPostJSON(t, r, "/integration/v1/auth/authorize", gin.H{
+		"client_id":      "work-desktop",
+		"redirect_uri":   redirectURI,
+		"state":          "st-wecom",
+		"code_challenge": pkceChallenge(testVerifier),
+		"device":         "dev-wecom",
+	}, nil)
+	if aw.Code != http.StatusOK {
+		t.Fatalf("authorize = %d, body=%s", aw.Code, aw.Body.String())
+	}
+	cb := doGet(t, r, "/integration/v1/auth/callback?code=wc-code&state=st-wecom", nil)
+	if cb.Code != http.StatusFound {
+		t.Fatalf("callback = %d, body=%s", cb.Code, cb.Body.String())
+	}
+	cbLoc, _ := url.Parse(cb.Header().Get("Location"))
+	code := cbLoc.Query().Get("code")
+
+	tw := doPostJSON(t, r, "/integration/v1/auth/token", tokenBody(code, "work-desktop", "dev-wecom", "work"), nil)
+	if tw.Code != http.StatusOK {
+		t.Fatalf("token = %d, body=%s", tw.Code, tw.Body.String())
+	}
+	tokenResp := decodeBody(t, tw)
+	if tokenResp["wecom_id"] != "union-wecom-1" {
+		t.Fatalf("token wecom_id = %v, want union-wecom-1", tokenResp["wecom_id"])
+	}
+
+	access, _ := tokenResp["access_token"].(string)
+	sw := doGet(t, r, "/integration/v1/session", map[string]string{"Authorization": "Bearer " + access})
+	if sw.Code != http.StatusOK {
+		t.Fatalf("session = %d, body=%s", sw.Code, sw.Body.String())
+	}
+	sessionResp := decodeBody(t, sw)
+	if sessionResp["wecom_id"] != "union-wecom-1" {
+		t.Fatalf("session wecom_id = %v, want union-wecom-1", sessionResp["wecom_id"])
+	}
+}

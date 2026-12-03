@@ -208,3 +208,12 @@ type SpaceRevocation struct {
 }
 
 func (SpaceRevocation) TableName() string { return "space_revocations" }
+
+type ModelAppPolicy struct {
+	ModelID     string    `gorm:"column:model_id;type:text;primaryKey" json:"model_id"`
+	AllowedApps string    `gorm:"column:allowed_apps;type:text;not null" json:"allowed_apps"`
+	UpdatedBy   string    `gorm:"column:updated_by;type:text;not null;default:''" json:"updated_by"`
+	UpdatedAt   time.Time `gorm:"column:updated_at;not null" json:"updated_at"`
+}
+
+func (ModelAppPolicy) TableName() string { return "model_app_policies" }

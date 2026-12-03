@@ -521,6 +521,7 @@ func (s *Storage) GetRootSpaceConfig(ctx context.Context, rootTenantID uint64, a
 		return nil, fmt.Errorf("query root models: %w", err)
 	}
 
+	policies, _ := s.ListModelAppPolicies(ctx)
 	rootModels := make([]model.RootModelDTO, 0, len(models))
 	for _, m := range models {
 		var params map[string]interface{}
@@ -565,6 +566,11 @@ func (s *Storage) GetRootSpaceConfig(ctx context.Context, rootTenantID uint64, a
 			source = "remote"
 		}
 
+		allowedApps, hasPolicy := policies[m.ID]
+		if !hasPolicy {
+			allowedApps = DefaultAllowedApps()
+		}
+
 		rootModels = append(rootModels, model.RootModelDTO{
 			ID:           m.ID,
 			Name:         m.Name,
@@ -576,6 +582,7 @@ func (s *Storage) GetRootSpaceConfig(ctx context.Context, rootTenantID uint64, a
 			APIKeyMasked: apiKeyMasked,
 			IsDefault:    m.IsDefault,
 			Status:       m.Status,
+			AllowedApps:  allowedApps,
 			Parameters:   clonedParams,
 		})
 	}
@@ -1311,4 +1318,46 @@ func (s *Storage) SyncSpaceSandbox(ctx context.Context, targetTenantID, rootTena
 
 		return fmt.Errorf("query target sandbox config: %w", targetErr)
 	})
+}
+
+type RootModelCredential struct {
+	BaseURL  string
+	Provider string
+	APIKey   string
+}
+
+func (s *Storage) GetRootModelCredential(ctx context.Context, rootTenantID uint64, modelID string, aesKey []byte) (*RootModelCredential, error) {
+	if rootTenantID == 0 || strings.TrimSpace(modelID) == "" {
+		return nil, fmt.Errorf("invalid root tenant or model id")
+	}
+	var m model.WeKnoraModel
+	if err := s.db.WithContext(ctx).
+		Where("tenant_id = ? AND id = ? AND deleted_at IS NULL", rootTenantID, strings.TrimSpace(modelID)).
+		First(&m).Error; err != nil {
+		return nil, err
+	}
+	var params map[string]interface{}
+	if m.Parameters != "" {
+		_ = json.Unmarshal([]byte(m.Parameters), &params)
+	}
+	baseURL, _ := params["base_url"].(string)
+	provider, _ := params["provider"].(string)
+	if provider == "" {
+		provider = "generic"
+	}
+	apiKeyRaw, _ := params["api_key"].(string)
+	if apiKeyRaw == "" {
+		apiKeyRaw, _ = params["app_secret"].(string)
+	}
+	apiKey := apiKeyRaw
+	if apiKeyRaw != "" && len(aesKey) > 0 {
+		if dec, decErr := crypto.DecryptAESGCM(apiKeyRaw, aesKey); decErr == nil {
+			apiKey = dec
+		}
+	}
+	return &RootModelCredential{
+		BaseURL:  strings.TrimSpace(baseURL),
+		Provider: strings.TrimSpace(provider),
+		APIKey:   strings.TrimSpace(apiKey),
+	}, nil
 }

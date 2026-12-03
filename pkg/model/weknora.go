@@ -170,6 +170,7 @@ type RootModelDTO struct {
 	APIKeyMasked string                 `json:"api_key_masked"`
 	IsDefault    bool                   `json:"is_default"`
 	Status       string                 `json:"status"`
+	AllowedApps  []string               `json:"allowed_apps"`
 	Parameters   map[string]interface{} `json:"parameters"`
 }
 
@@ -221,6 +222,7 @@ type UpdateModelReq struct {
 	APIKey      string                 `json:"api_key"`
 	IsDefault   bool                   `json:"is_default"`
 	Status      string                 `json:"status"`
+	AllowedApps *[]string              `json:"allowed_apps"`
 	Parameters  map[string]interface{} `json:"parameters"`
 	Deleted     bool                   `json:"deleted,omitempty"`
 }
