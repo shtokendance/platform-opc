@@ -3,6 +3,8 @@ package handler
 import (
 	"context"
 	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 
@@ -13,6 +15,7 @@ import (
 	"weknora-tokendance/pkg/wecom"
 
 	"github.com/gin-gonic/gin"
+	"github.com/golang-jwt/jwt/v5"
 )
 
 type customerWeCom struct{ detail wecom.UserDetail }
@@ -22,6 +25,54 @@ func (w customerWeCom) GetUserInfoByCode(string) (*wecom.OAuthUserResponse, erro
 }
 func (w customerWeCom) GetUserDetailByID(string) (*wecom.UserDetail, error) {
 	return &w.detail, nil
+}
+
+func TestCustomerWeComCodeDefaultDepartment(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		tenant    uint64
+		admins    []string
+		wantCode  string
+		wantName  string
+		wantAdmin bool
+	}{
+		{"configured administrator", 10001, []string{"another", "jon.long"}, "10001", "公共工作区", true},
+		{"ordinary member", 10001, []string{"Jon.Long"}, "10001", "公共工作区", false},
+		{"other tenant", 10002, []string{"jon.long"}, "", "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, s := setupIntegrationTest(t, newFakeAccountCenter(t), &fakeWecomIdentity{})
+			cfg := &config.Config{
+				GraphQL: config.GraphQLConfig{Mode: "wecom"},
+				WeCom:   config.WeComConfig{CorpID: testCorpID},
+				WeKnora: config.WeKnoraConfig{RootTenantID: tc.tenant},
+				Code:    config.CodeConfig{DefaultWorkspaceAdminUserIDs: tc.admins},
+			}
+			wk := customerWeCom{wecom.UserDetail{UserID: "jon.long", Status: 1}}
+			h := NewHandler(cfg, wk, nil, nil, nil, s)
+			r := gin.New()
+			r.GET("/wecom/callback", h.OAuthCallback)
+			res := httptest.NewRecorder()
+			r.ServeHTTP(res, httptest.NewRequest(http.MethodGet, "/wecom/callback?code=test&state=code-desktop", nil))
+			if res.Code != http.StatusFound {
+				t.Fatalf("OAuth callback: %d %s", res.Code, res.Body)
+			}
+			location, err := url.Parse(res.Header().Get("Location"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			claims := jwt.MapClaims{}
+			_, err = jwt.ParseWithClaims(location.Query().Get("token"), claims, func(*jwt.Token) (any, error) {
+				return []byte(resolveCodeJWTSecret(cfg)), nil
+			}, jwt.WithValidMethods([]string{"HS256"}))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if claims["dept_code"] != tc.wantCode || claims["dept_name"] != tc.wantName || claims["is_dept_manager"] != tc.wantAdmin {
+				t.Fatalf("department = %v %v, admin = %v", claims["dept_code"], claims["dept_name"], claims["is_dept_manager"])
+			}
+		})
+	}
 }
 
 func TestCustomerWeComOIDCWithoutContactFields(t *testing.T) {

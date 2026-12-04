@@ -85,8 +85,9 @@ type AppDeployConfig struct {
 // BaseURL 为 code 后端可达地址；ServiceToken 为与 code 侧共享的服务令牌
 // （env 注入，常量时间比较）。未配置 BaseURL 时推送通道不注册。
 type CodeConfig struct {
-	BaseURL      string `yaml:"base_url"`
-	ServiceToken string `yaml:"service_token"`
+	BaseURL                      string   `yaml:"base_url"`
+	ServiceToken                 string   `yaml:"service_token"`
+	DefaultWorkspaceAdminUserIDs []string `yaml:"default_workspace_admin_user_ids"`
 }
 
 // BridgeConfig knowledge 兼容桥（TASK-P09 / ADR-004）配置。

@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -468,6 +469,10 @@ func (h *Handler) OAuthCallback(c *gin.Context) {
 		} else if acUser != nil {
 			deptCode = acUser.DepartmentCode
 			deptName = acUser.DepartmentCode
+		} else if h.cfg != nil && h.cfg.GraphQL.UsesNativeWeCom() && user != nil && user.TenantID == 10001 {
+			deptCode = "10001"
+			deptName = "公共工作区"
+			isLeader = slices.Contains(h.cfg.Code.DefaultWorkspaceAdminUserIDs, userInfo.UserID)
 		}
 
 		// 若不是中心主管，检查直属部门主管（层级继承管理权）

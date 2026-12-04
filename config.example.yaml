@@ -92,6 +92,10 @@ auth:
 # knowledge 侧 OIDC 客户端 (/oidc/token、/oidc/userinfo)：企微 code 兑换 10min JWT，
 # userinfo 返回账户中心真实 {sub, name, email}。两个字段任一为空时两个端点 501
 # fail-closed（不签发任何令牌）；真实值禁止入库，经 OIDC_CLIENT_ID/OIDC_CLIENT_SECRET 注入。
+# 企微原生模式的 Code OPC 公共工作区管理员，填写企微 UserID。
+code:
+  default_workspace_admin_user_ids: []
+
 oidc:
   client_id: ""
   client_secret: ""
