@@ -6,6 +6,33 @@ import (
 	"testing"
 )
 
+func TestLoadConfig_AccountCenterMode(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.WriteFile(path, []byte("graphql:\n  endpoint: http://omni-router.benlai.com/graphql\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("ACCOUNT_CENTER_MODE", "wecom")
+	cfg, err := LoadConfig(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.GraphQL.Endpoint != "" || !cfg.GraphQL.UsesNativeWeCom() {
+		t.Fatal("expected no GraphQL endpoint in WeCom mode")
+	}
+	t.Setenv("ACCOUNT_CENTER_MODE", "")
+	cfg, err = LoadConfig(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.GraphQL.Endpoint == "" || cfg.GraphQL.UsesNativeWeCom() {
+		t.Fatal("expected GraphQL compatibility mode")
+	}
+	t.Setenv("ACCOUNT_CENTER_MODE", "bad-mode")
+	if _, err := LoadConfig(path); err == nil {
+		t.Fatal("unexpected success for invalid mode")
+	}
+}
+
 func TestLoadConfig_FallbackEmailDomain(t *testing.T) {
 	for _, tc := range []struct {
 		name, yaml, env, want string

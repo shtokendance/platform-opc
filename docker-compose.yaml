@@ -9,6 +9,7 @@ services:
       - "3002:3002"
     environment:
       - TZ=Asia/Shanghai
+      - ACCOUNT_CENTER_MODE=${ACCOUNT_CENTER_MODE:-}
       - SYNC_FALLBACK_EMAIL_DOMAIN=${SYNC_FALLBACK_EMAIL_DOMAIN:-}
     volumes:
       - ./tokendance-gateway:/app/tokendance-gateway:ro

@@ -272,28 +272,21 @@ func (h *IntegrationHandler) Callback(c *gin.Context) {
 		return
 	}
 
-	acUser, err := h.ac.GetUserByUnionNo(ctx, userInfo.UserID)
-	if err != nil {
-		redirectWithError(errCodeAccountCenterUnavailable)
-		log.Printf("[Integration] account center query failed (txn=%s, unionNo=%s): %v", txn.LoginTxnID, userInfo.UserID, err)
-		return
-	}
-	if acUser == nil {
-		redirectWithError(errCodeSubjectNotProvisioned)
-		return
-	}
-
-	link, err := h.identity.Resolve(ctx, identitySourceWecom, h.cfg.WeCom.CorpID, acUser.ID)
+	link, err := h.resolveLoginIdentity(ctx, userInfo.UserID)
 	if err != nil {
 		switch {
+		case errors.Is(err, errLoginAccountCenterUnavailable):
+			redirectWithError(errCodeAccountCenterUnavailable)
+		case errors.Is(err, errWeComDirectoryUnavailable):
+			redirectWithError(errCodeWecomExchangeFailed)
 		case errors.Is(err, identity.ErrNotProvisioned):
 			redirectWithError(errCodeSubjectNotProvisioned)
 		case errors.Is(err, identity.ErrConflict):
 			redirectWithError(errCodeSubjectConflict)
 		default:
 			h.failTxnAndRedirect(c, ctx, txn, state, errCodeInternal)
-			log.Printf("[Integration] identity resolve failed (txn=%s): %v", txn.LoginTxnID, err)
 		}
+		log.Printf("[Integration] resolve login identity failed (txn=%s): %v", txn.LoginTxnID, err)
 		return
 	}
 
@@ -311,12 +304,31 @@ func (h *IntegrationHandler) Callback(c *gin.Context) {
 	h.audit(ctx, link.ID, "integration.auth.code.issued", "GET /integration/v1/auth/callback", map[string]interface{}{
 		"result":       "allowed",
 		"login_txn_id": txn.LoginTxnID,
-		"subject":      acUser.ID,
+		"subject":      link.ImmutableSubject,
 		"expires_in_s": int(authCodeTTL.Seconds()),
 	}, c)
 
 	target := txn.RedirectURI + "?code=" + url.QueryEscape(rawCode) + "&state=" + url.QueryEscape(state)
 	c.Redirect(http.StatusFound, target)
+}
+
+var errLoginAccountCenterUnavailable = errors.New("account center unavailable")
+
+func (h *IntegrationHandler) resolveLoginIdentity(ctx context.Context, userID string) (*model.IdentityLink, error) {
+	if h.cfg.GraphQL.UsesNativeWeCom() {
+		directory, _ := h.wecom.(wecomProfileAPI)
+		_, link, err := resolveNativeWeComAccount(ctx, h.cfg, directory, h.storage, userID)
+		return link, err
+	}
+
+	acUser, err := h.ac.GetUserByUnionNo(ctx, userID)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", errLoginAccountCenterUnavailable, err)
+	}
+	if acUser == nil {
+		return nil, identity.ErrNotProvisioned
+	}
+	return h.identity.Resolve(ctx, identitySourceWecom, h.cfg.WeCom.CorpID, acUser.ID)
 }
 
 // failTxnAndRedirect 把事务标记 failed 并 302 回 redirect_uri 携带错误码。

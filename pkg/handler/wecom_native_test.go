@@ -1,0 +1,112 @@
+package handler
+
+import (
+	"context"
+	"net/http"
+	"testing"
+
+	"weknora-tokendance/config"
+	"weknora-tokendance/pkg/authz"
+	"weknora-tokendance/pkg/model"
+	"weknora-tokendance/pkg/syncservice"
+	"weknora-tokendance/pkg/wecom"
+
+	"github.com/gin-gonic/gin"
+)
+
+type customerWeCom struct{ detail wecom.UserDetail }
+
+func (w customerWeCom) GetUserInfoByCode(string) (*wecom.OAuthUserResponse, error) {
+	return &wecom.OAuthUserResponse{UserID: w.detail.UserID}, nil
+}
+func (w customerWeCom) GetUserDetailByID(string) (*wecom.UserDetail, error) {
+	return &w.detail, nil
+}
+
+func TestCustomerWeComOIDCAndWorkShareOneIdentity(t *testing.T) {
+	_, s := setupIntegrationTest(t, newFakeAccountCenter(t), &fakeWecomIdentity{})
+	cfg := &config.Config{
+		GraphQL: config.GraphQLConfig{Mode: "wecom"},
+		Server:  config.ServerConfig{ExternalBaseURL: "http://127.0.0.1:3002"},
+		WeKnora: config.WeKnoraConfig{BaseURL: "http://weknora.internal"},
+		WeCom:   config.WeComConfig{CorpID: testCorpID},
+		Sync:    config.SyncConfig{FallbackEmailDomain: "customer.example"},
+		Auth:    config.AuthConfig{Key: testAuthKey},
+		OIDC:    config.OIDCConfig{ClientID: testOIDCClientID, ClientSecret: testOIDCClientSecret},
+	}
+	wk := customerWeCom{wecom.UserDetail{UserID: "employee", Name: "员工", Mobile: "13800138000", Status: 1}}
+	h := NewHandler(cfg, wk, nil, nil, nil, s)
+	r := gin.New()
+	r.POST("/oidc/token", h.OIDCToken)
+	r.GET("/oidc/userinfo", h.OIDCUserInfo)
+	response := doPostForm(t, r, "/oidc/token", oidcTokenForm("customer-code"), nil)
+	if response.Code != http.StatusOK {
+		t.Fatalf("OIDC token: %d %s", response.Code, response.Body)
+	}
+	info := decodeBody(t, response)
+	claims := doGet(t, r, "/oidc/userinfo", map[string]string{"Authorization": "Bearer " + info["access_token"].(string)})
+	if claims.Code != http.StatusOK || decodeBody(t, claims)["email"] != "13800138000@customer.example" {
+		t.Fatalf("userinfo: %d %s", claims.Code, claims.Body)
+	}
+	ih := NewIntegrationHandler(cfg, wk, nil, s)
+	r.POST("/integration/v1/auth/authorize", ih.Authorize)
+	r.GET("/integration/v1/auth/callback", ih.Callback)
+	r.POST("/integration/v1/auth/token", ih.Token)
+	_, code := authorizeCallbackChain(t, r, clientWorkDesktop, "http://127.0.0.1:5173/callback", "customer-state", pkceChallenge(testVerifier), "customer-device")
+	work := doPostJSON(t, r, "/integration/v1/auth/token", tokenBody(code, clientWorkDesktop, "customer-device", audienceWork), nil)
+	if work.Code != http.StatusOK {
+		t.Fatalf("WorkOPC token: %d %s", work.Code, work.Body)
+	}
+	link, err := ih.resolveLoginIdentity(context.Background(), "employee")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var user model.WeKnoraUser
+	if err := s.DB().First(&user, "id = ?", link.KnowledgeUserID).Error; err != nil {
+		t.Fatal(err)
+	}
+	if user.TenantID != 0 || user.IsSystemAdmin || user.CanAccessAllTenants || user.Email != "13800138000@customer.example" {
+		t.Fatalf("unexpected provisioned user: %+v", user)
+	}
+	var count int64
+	if err := s.DB().Model(&model.WeKnoraUser{}).Count(&count).Error; err != nil || count != 1 {
+		t.Fatalf("user count %d, err %v", count, err)
+	}
+	if err := s.DB().Create(&model.WeKnoraTenant{ID: 123, Name: "Customer workspace", Status: "active"}).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := s.EnsureTenantMembership(context.Background(), user.ID, 123, "viewer"); err != nil {
+		t.Fatal(err)
+	}
+	entitlements, err := authz.EffectiveSpaceEntitlements(context.Background(), s, link)
+	if err != nil || len(entitlements) != 1 || entitlements[0].TenantID != "123" || entitlements[0].Capability != "" {
+		t.Fatalf("expected only the manually assigned space, entitlements=%+v, err=%v", entitlements, err)
+	}
+}
+
+func TestCustomerWeComDisablesOrganizationSync(t *testing.T) {
+	svc := syncservice.NewService(&config.Config{GraphQL: config.GraphQLConfig{Mode: "wecom"}}, nil, nil, nil)
+	if _, err := svc.Run(context.Background(), "full", "", "test", "admin", "v1"); err != syncservice.ErrDisabled {
+		t.Fatalf("sync run: %v", err)
+	}
+	if _, err := svc.Retry(context.Background(), "old-run"); err != syncservice.ErrDisabled {
+		t.Fatalf("sync retry: %v", err)
+	}
+}
+
+func TestCustomerWeComRejectsExistingUnlinkedEmailAndInactiveEmployee(t *testing.T) {
+	for _, status := range []int{1, 2} {
+		t.Run(map[int]string{1: "existing email", 2: "inactive employee"}[status], func(t *testing.T) {
+			_, s := setupIntegrationTest(t, newFakeAccountCenter(t), &fakeWecomIdentity{})
+			if err := s.DB().Create(&model.WeKnoraUser{ID: "existing", Username: "admin", Email: "admin@customer.example", PasswordHash: "hash", IsActive: true, IsSystemAdmin: true}).Error; err != nil {
+				t.Fatal(err)
+			}
+			cfg := &config.Config{GraphQL: config.GraphQLConfig{Mode: "wecom"}, WeCom: config.WeComConfig{CorpID: testCorpID}}
+			wk := customerWeCom{wecom.UserDetail{UserID: "employee", BizMail: "admin@customer.example", Status: status}}
+			ih := NewIntegrationHandler(cfg, wk, nil, s)
+			if link, err := ih.resolveLoginIdentity(context.Background(), "employee"); err == nil || link != nil {
+				t.Fatalf("unexpected link %+v, err %v", link, err)
+			}
+		})
+	}
+}

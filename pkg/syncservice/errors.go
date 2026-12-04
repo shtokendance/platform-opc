@@ -63,6 +63,8 @@ const (
 
 // 错误码（BND-180 枚举扩展，管理接口按码映射 HTTP 状态）。
 var (
+	// ErrDisabled indicates that the deployment uses WeCom login only.
+	ErrDisabled = errors.New("ORG_SYNC_DISABLED")
 	// ErrInvalidRequest 参数校验失败（400 INVALID_REQUEST）。
 	ErrInvalidRequest = errors.New("SYNC_INVALID_REQUEST")
 	// ErrConflict 同 scope+department_code 存在持锁运行中的 run（409 SYNC_RUN_CONFLICT）。

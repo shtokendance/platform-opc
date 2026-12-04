@@ -77,6 +77,8 @@ func (h *Handler) AdminTriggerSyncAll(c *gin.Context) {
 	runID, err := h.syncService.Run(ctx, string(syncservice.ScopeFull), "", "admin-sync-all|"+uuid.NewString(), triggeredBy, "rules/v1")
 	if err != nil {
 		switch {
+		case errors.Is(err, syncservice.ErrDisabled):
+			c.JSON(http.StatusServiceUnavailable, gin.H{"code": -1, "message": "组织架构同步在企微登录模式下已关闭"})
 		case errors.Is(err, syncservice.ErrConflict):
 			c.JSON(http.StatusConflict, gin.H{"code": -1, "message": "已有同步任务正在进行中，请勿重复触发 (SYNC_RUN_CONFLICT)"})
 		case errors.Is(err, syncservice.ErrInvalidRequest):

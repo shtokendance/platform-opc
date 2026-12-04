@@ -88,8 +88,11 @@ func main() {
 	log.Println("[Main] Initializing WeCom Client...")
 	wecomClient := wecom.NewClient(cfg.WeCom)
 
-	log.Println("[Main] Initializing Unified Account Center Client...")
-	acClient := accountcenter.NewClient(cfg.GraphQL.Endpoint)
+	var acClient *accountcenter.Client
+	if !cfg.GraphQL.UsesNativeWeCom() {
+		log.Println("[Main] Initializing Unified Account Center Client...")
+		acClient = accountcenter.NewClient(cfg.GraphQL.Endpoint)
+	}
 
 	log.Println("[Main] Initializing Syncer & AuthService...")
 	syncerInstance := syncer.NewSyncer(cfg, wecomClient, acClient, storageInstance)

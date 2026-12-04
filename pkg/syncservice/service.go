@@ -427,6 +427,9 @@ func (s *Service) diff(ctx context.Context, scope Scope, departmentCode string, 
 // Run 执行一次同步运行（同步阻塞至终态）。幂等：idempotency_key 命中既有 run
 // 直接返回原 run_id；互斥：同 scope+department_code 持锁运行中 → ErrConflict。
 func (s *Service) Run(ctx context.Context, scope, departmentCode, idempotencyKey, triggeredBy, ruleVersion string) (string, error) {
+	if s.cfg != nil && s.cfg.GraphQL.UsesNativeWeCom() {
+		return "", ErrDisabled
+	}
 	if err := validateParams(scope, departmentCode, idempotencyKey, ruleVersion); err != nil {
 		return "", err
 	}
@@ -497,6 +500,9 @@ func (s *Service) Run(ctx context.Context, scope, departmentCode, idempotencyKey
 // Retry 重放 failed/partial_failed run：重新拉快照（快照不落盘，只能重取），
 // 对未 applied/skipped 的步骤按幂等键去重重放，成功后步骤转 applied 并重算 run 状态。
 func (s *Service) Retry(ctx context.Context, runID string) (string, error) {
+	if s.cfg != nil && s.cfg.GraphQL.UsesNativeWeCom() {
+		return "", ErrDisabled
+	}
 	run, err := s.storage.GetSyncRun(ctx, runID)
 	if err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {

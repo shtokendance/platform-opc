@@ -143,6 +143,8 @@ func (h *AdminSyncHandler) CreateSyncRun(c *gin.Context) {
 	runID, err := h.service.Run(ctx, req.Scope, req.DepartmentCode, req.IdempotencyKey, claims.Subject, req.RuleVersion)
 	if err != nil {
 		switch {
+		case errors.Is(err, syncservice.ErrDisabled):
+			h.deny(c, http.StatusServiceUnavailable, "ORG_SYNC_DISABLED", "organization sync is disabled in WeCom sign-in mode")
 		case errors.Is(err, syncservice.ErrConflict):
 			h.deny(c, http.StatusConflict, "SYNC_RUN_CONFLICT", "another sync run holds the lock for this scope")
 		case errors.Is(err, syncservice.ErrInvalidRequest):
@@ -222,6 +224,10 @@ func (h *AdminSyncHandler) ListSyncRuns(c *gin.Context) {
 func (h *AdminSyncHandler) RetrySyncRun(c *gin.Context) {
 	claims := h.claims(c)
 	if !h.requireSystemAdmin(c, claims) {
+		return
+	}
+	if h.cfg.GraphQL.UsesNativeWeCom() {
+		h.deny(c, http.StatusServiceUnavailable, "ORG_SYNC_DISABLED", "organization sync is disabled in WeCom sign-in mode")
 		return
 	}
 	runID := c.Param("id")

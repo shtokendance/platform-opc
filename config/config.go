@@ -152,8 +152,12 @@ type NavConfig struct {
 }
 
 type GraphQLConfig struct {
+	Mode     string `yaml:"mode"`
 	Endpoint string `yaml:"endpoint"` // 统一账户中心 GraphQL 地址，如 http://omni-router.benlai.com/graphql
 }
+
+// UsesNativeWeCom selects the customer's WeCom directory for individual sign-in.
+func (c GraphQLConfig) UsesNativeWeCom() bool { return c.Mode == "wecom" }
 
 type ServerConfig struct {
 	Port int `yaml:"port"`
@@ -232,10 +236,22 @@ func LoadConfig(path string) (*Config, error) {
 	}
 	cfg.Sync.FallbackEmailDomain = domain
 
-	if cfg.GraphQL.Endpoint == "" {
+	if mode := strings.TrimSpace(os.Getenv("ACCOUNT_CENTER_MODE")); mode != "" {
+		cfg.GraphQL.Mode = mode
+	}
+	cfg.GraphQL.Mode = strings.ToLower(strings.TrimSpace(cfg.GraphQL.Mode))
+	switch cfg.GraphQL.Mode {
+	case "", "graphql":
+		cfg.GraphQL.Mode = "graphql"
+	case "wecom":
+		cfg.GraphQL.Endpoint = ""
+	default:
+		return nil, fmt.Errorf("graphql.mode or ACCOUNT_CENTER_MODE must be graphql or wecom")
+	}
+	if !cfg.GraphQL.UsesNativeWeCom() && cfg.GraphQL.Endpoint == "" {
 		cfg.GraphQL.Endpoint = "http://omni-router.benlai.com/graphql"
 	}
-	if !isHTTPSOrPrivateEndpoint(cfg.GraphQL.Endpoint) {
+	if !cfg.GraphQL.UsesNativeWeCom() && !isHTTPSOrPrivateEndpoint(cfg.GraphQL.Endpoint) {
 		// 仅告警，不改变行为：账户中心 endpoint 走明文 HTTP 且非内网地址时，请求内容可能被窃听或篡改
 		log.Printf("[Config] WARNING: graphql.endpoint %q 既不是 HTTPS 也不是明确的内网地址，生产环境建议使用 HTTPS 或内网服务名", cfg.GraphQL.Endpoint)
 	}

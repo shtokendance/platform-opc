@@ -4,6 +4,7 @@ import (
 	"context"
 	"strconv"
 
+	"weknora-tokendance/pkg/identity"
 	"weknora-tokendance/pkg/model"
 	"weknora-tokendance/pkg/storage"
 )
@@ -25,7 +26,7 @@ func EffectiveSpaceEntitlements(ctx context.Context, s *storage.Storage, link *m
 		return nil, ErrIdentityDisabled
 	}
 	managed, err := s.ListActiveManagedEntitlementsBySubject(ctx, link.ImmutableSubject)
-	if err != nil || len(managed) == 0 {
+	if err != nil || (len(managed) == 0 && link.IdentitySource != identity.SourceNativeWeCom) {
 		return nil, err
 	}
 	var ids []uint64

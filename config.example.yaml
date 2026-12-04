@@ -70,6 +70,9 @@ milvus:
 sync:
   fallback_email_domain: ""                 # 员工缺邮箱时使用 手机号@此域名，可由 SYNC_FALLBACK_EMAIL_DOMAIN 覆盖。留空沿用 benlai.com。
 
+graphql:
+  mode: graphql                            # wecom 使用客户自己的企微登录，关闭组织同步，可由 ACCOUNT_CENTER_MODE 覆盖。
+
 # 管理后台 (/admin/api) 安全基线 (BND-170/171)
 admin:
   key: "Opc@2026!Admin"                     # 管理后台登录密码（字母+数字+特殊字符，经 PLATFORM_ADMIN_KEY 覆盖，可直接用于 /admin/login 页面登录）

@@ -5,6 +5,7 @@ import (
 	"crypto/subtle"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -19,6 +20,7 @@ import (
 	"weknora-tokendance/pkg/accountcenter"
 	"weknora-tokendance/pkg/auth"
 	"weknora-tokendance/pkg/deploy"
+	"weknora-tokendance/pkg/identity"
 	"weknora-tokendance/pkg/model"
 	"weknora-tokendance/pkg/storage"
 	"weknora-tokendance/pkg/syncer"
@@ -340,51 +342,71 @@ func (h *Handler) OAuthCallback(c *gin.Context) {
 		return
 	}
 
-	// 2. 从统一账户中心精确获取员工信息 (姓名、官方邮箱、手机号、部门编码)
-	acUser, acErr := h.ac.GetUserByUnionNo(ctx, userInfo.UserID)
-	if acErr != nil {
-		log.Printf("[OAuth] Query account center failed for %s: %v", userInfo.UserID, acErr)
-		c.JSON(http.StatusBadGateway, gin.H{"error": "account center unavailable, please retry later"})
-		return
-	}
-
-	// 降级兜底：企微原生 user/get（仅当账户中心无此记录时尝试，且绝不拼接假邮箱）
+	var acUser *accountcenter.SysUser
 	var detail *wecom.UserDetail
-	if acUser == nil {
-		detail, err = h.wecom.GetUserDetailByID(userInfo.UserID)
+	var user *model.WeKnoraUser
+	var email, username string
+	if h.cfg != nil && h.cfg.GraphQL.UsesNativeWeCom() {
+		user, _, err = resolveNativeWeComAccount(ctx, h.cfg, h.wecom, h.storage, userInfo.UserID)
 		if err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"error": fmt.Sprintf("fetch user detail failed: %v", err)})
+			status := http.StatusForbidden
+			if errors.Is(err, errWeComDirectoryUnavailable) {
+				status = http.StatusBadGateway
+			} else if !errors.Is(err, identity.ErrConflict) && !errors.Is(err, identity.ErrNotProvisioned) {
+				status = http.StatusInternalServerError
+			}
+			c.JSON(status, gin.H{"error": "unable to sign in with this WeCom account"})
 			return
 		}
+		detail = &wecom.UserDetail{UserID: userInfo.UserID}
+		email, username = user.Email, user.Username
 	} else {
-		detail = &wecom.UserDetail{
-			UserID:    acUser.UnionNo,
-			Name:      acUser.UserName,
-			Mobile:    acUser.Mobile,
-			Telephone: acUser.Mobile,
-			Email:     acUser.Email,
-			BizMail:   acUser.Email,
-			Status:    1,
+		// 2. 从统一账户中心精确获取员工信息 (姓名、官方邮箱、手机号、部门编码)
+		var acErr error
+		acUser, acErr = h.ac.GetUserByUnionNo(ctx, userInfo.UserID)
+		if acErr != nil {
+			log.Printf("[OAuth] Query account center failed for %s: %v", userInfo.UserID, acErr)
+			c.JSON(http.StatusBadGateway, gin.H{"error": "account center unavailable, please retry later"})
+			return
 		}
-	}
 
-	phone := detail.Mobile
-	if phone == "" {
-		phone = detail.Telephone
-	}
-	email := strings.TrimSpace(detail.BizMail)
-	if email == "" {
-		email = strings.TrimSpace(detail.Email)
-	}
-	if email == "" {
-		log.Printf("[OAuth] User %s has no email in account center/wecom, denying login", userInfo.UserID)
-		c.JSON(http.StatusForbidden, gin.H{"error": "user email not found, please contact administrator"})
-		return
-	}
+		// 降级兜底：企微原生 user/get（仅当账户中心无此记录时尝试，且绝不拼接假邮箱）
+		if acUser == nil {
+			detail, err = h.wecom.GetUserDetailByID(userInfo.UserID)
+			if err != nil {
+				c.JSON(http.StatusInternalServerError, gin.H{"error": fmt.Sprintf("fetch user detail failed: %v", err)})
+				return
+			}
+		} else {
+			detail = &wecom.UserDetail{
+				UserID:    acUser.UnionNo,
+				Name:      acUser.UserName,
+				Mobile:    acUser.Mobile,
+				Telephone: acUser.Mobile,
+				Email:     acUser.Email,
+				BizMail:   acUser.Email,
+				Status:    1,
+			}
+		}
 
-	username := detail.Name
-	if strings.TrimSpace(username) == "" {
-		username = detail.UserID
+		phone := detail.Mobile
+		if phone == "" {
+			phone = detail.Telephone
+		}
+		email = strings.TrimSpace(detail.BizMail)
+		if email == "" {
+			email = strings.TrimSpace(detail.Email)
+		}
+		if email == "" {
+			log.Printf("[OAuth] User %s has no email in account center/wecom, denying login", userInfo.UserID)
+			c.JSON(http.StatusForbidden, gin.H{"error": "user email not found, please contact administrator"})
+			return
+		}
+
+		username = detail.Name
+		if strings.TrimSpace(username) == "" {
+			username = detail.UserID
+		}
 	}
 
 	// -------------------------------------------------------------
@@ -535,9 +557,11 @@ func (h *Handler) OAuthCallback(c *gin.Context) {
 		}
 	}
 
-	user, err := h.storage.GetUserByEmailOrUsername(ctx, email, username)
-	if err != nil || user == nil {
-		user, _ = h.storage.GetUserByEmailOrUsername(ctx, fmt.Sprintf("%s@wecom.local", strings.ToLower(detail.UserID)), detail.UserID)
+	if user == nil {
+		user, err = h.storage.GetUserByEmailOrUsername(ctx, email, username)
+		if err != nil || user == nil {
+			user, _ = h.storage.GetUserByEmailOrUsername(ctx, fmt.Sprintf("%s@wecom.local", strings.ToLower(detail.UserID)), detail.UserID)
+		}
 	}
 	if user == nil {
 		c.JSON(http.StatusForbidden, gin.H{"error": "user record provision failed, please contact admin"})
@@ -766,21 +790,38 @@ func (h *Handler) OIDCToken(c *gin.Context) {
 		return
 	}
 
-	// 统一账户中心精确匹配（失败/未找到 → 400，绝不造用户、绝不兜底假邮箱）。
-	acUser, acErr := h.ac.GetUserByUnionNo(c.Request.Context(), userInfo.UserID)
-	if acErr != nil || acUser == nil {
-		log.Printf("[OIDC] account center lookup failed for %s: %v (deny, no user provisioning)", userInfo.UserID, acErr)
-		deny(http.StatusBadRequest, "invalid_grant", "subject unknown to account center", issuedBy, map[string]interface{}{
-			"subject": userInfo.UserID,
-		})
-		return
-	}
-	if acUser.Email == "" {
-		log.Printf("[OIDC] account center user %s (%s) has no email, denying OIDC login", acUser.ID, userInfo.UserID)
-		deny(http.StatusBadRequest, "invalid_grant", "subject has no email in account center", issuedBy, map[string]interface{}{
-			"subject": userInfo.UserID,
-		})
-		return
+	var email, displayName, auditSubject string
+	if h.cfg.GraphQL.UsesNativeWeCom() {
+		user, _, err := resolveNativeWeComAccount(c.Request.Context(), h.cfg, h.wecom, h.storage, userInfo.UserID)
+		if err != nil {
+			if errors.Is(err, errWeComDirectoryUnavailable) {
+				deny(http.StatusBadGateway, "temporarily_unavailable", "WeCom directory unavailable", issuedBy, nil)
+			} else if errors.Is(err, identity.ErrConflict) || errors.Is(err, identity.ErrNotProvisioned) {
+				deny(http.StatusBadRequest, "invalid_grant", "WeCom account is not eligible for sign-in", issuedBy, nil)
+			} else {
+				deny(http.StatusInternalServerError, "server_error", "could not resolve WeCom account", issuedBy, nil)
+			}
+			return
+		}
+		email, displayName, auditSubject = user.Email, user.Username, userInfo.UserID
+	} else {
+		// 统一账户中心精确匹配（失败/未找到 → 400，绝不造用户、绝不兜底假邮箱）。
+		acUser, acErr := h.ac.GetUserByUnionNo(c.Request.Context(), userInfo.UserID)
+		if acErr != nil || acUser == nil {
+			log.Printf("[OIDC] account center lookup failed for %s: %v (deny, no user provisioning)", userInfo.UserID, acErr)
+			deny(http.StatusBadRequest, "invalid_grant", "subject unknown to account center", issuedBy, map[string]interface{}{
+				"subject": userInfo.UserID,
+			})
+			return
+		}
+		if acUser.Email == "" {
+			log.Printf("[OIDC] account center user %s (%s) has no email, denying OIDC login", acUser.ID, userInfo.UserID)
+			deny(http.StatusBadRequest, "invalid_grant", "subject has no email in account center", issuedBy, map[string]interface{}{
+				"subject": userInfo.UserID,
+			})
+			return
+		}
+		email, displayName, auditSubject = acUser.Email, acUser.UserName, acUser.UnionNo
 	}
 
 	now := time.Now()
@@ -788,8 +829,8 @@ func (h *Handler) OIDCToken(c *gin.Context) {
 		"iss":   "platform-oidc",
 		"aud":   h.cfg.OIDC.ClientID,
 		"sub":   userInfo.UserID,
-		"email": acUser.Email,
-		"name":  acUser.UserName,
+		"email": email,
+		"name":  displayName,
 		"iat":   now.Unix(),
 		"exp":   now.Add(10 * time.Minute).Unix(),
 		"jti":   uuid.NewString(),
@@ -800,10 +841,10 @@ func (h *Handler) OIDCToken(c *gin.Context) {
 		return
 	}
 
-	h.auditOIDC(c, "integration.oidc.token.issued", "oidc:"+acUser.UnionNo, map[string]interface{}{
+	h.auditOIDC(c, "integration.oidc.token.issued", "oidc:"+auditSubject, map[string]interface{}{
 		"result":  "issued",
 		"subject": userInfo.UserID,
-		"email":   acUser.Email,
+		"email":   email,
 		"jti":     claims["jti"],
 	})
 	c.JSON(http.StatusOK, gin.H{

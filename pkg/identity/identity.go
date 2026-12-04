@@ -16,6 +16,9 @@ import (
 	"weknora-tokendance/pkg/storage"
 )
 
+// SourceNativeWeCom separates enterprise WeCom user IDs from account-center subjects.
+const SourceNativeWeCom = "wecom-native"
+
 var (
 	// ErrNotProvisioned 表示该主体在身份关联账本中没有 active 记录。
 	ErrNotProvisioned = errors.New("identity: subject not provisioned")
