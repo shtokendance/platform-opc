@@ -112,6 +112,7 @@ func provisionNativeWeComAccount(ctx context.Context, cfg *config.Config, s *sto
 	user := model.WeKnoraUser{
 		ID: id, Username: name + "-" + id[:12], Email: email,
 		PasswordHash: "!", IsActive: true, Preferences: string(prefs),
+		TenantID: cfg.WeKnora.RootTenantID,
 	}
 	db := s.DB().WithContext(ctx)
 	if res := db.Clauses(clause.OnConflict{DoNothing: true}).Create(&user); res.Error != nil {
@@ -125,6 +126,11 @@ func provisionNativeWeComAccount(ctx context.Context, cfg *config.Config, s *sto
 		}
 		if !user.IsActive {
 			return identity.ErrNotProvisioned
+		}
+	}
+	if cfg.WeKnora.RootTenantID > 0 {
+		if err := s.EnsureTenantMembership(ctx, id, cfg.WeKnora.RootTenantID, "contributor"); err != nil {
+			return err
 		}
 	}
 	link := &model.IdentityLink{

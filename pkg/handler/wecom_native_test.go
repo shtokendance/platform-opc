@@ -28,10 +28,13 @@ func TestCustomerWeComOIDCWithoutContactFields(t *testing.T) {
 	_, s := setupIntegrationTest(t, newFakeAccountCenter(t), &fakeWecomIdentity{})
 	cfg := &config.Config{
 		GraphQL: config.GraphQLConfig{Mode: "wecom"},
-		WeKnora: config.WeKnoraConfig{BaseURL: "http://weknora.internal"},
+		WeKnora: config.WeKnoraConfig{BaseURL: "http://weknora.internal", RootTenantID: 10001},
 		WeCom:   config.WeComConfig{CorpID: testCorpID},
 		Auth:    config.AuthConfig{Key: testAuthKey},
 		OIDC:    config.OIDCConfig{ClientID: testOIDCClientID, ClientSecret: testOIDCClientSecret},
+	}
+	if err := s.DB().Create(&model.WeKnoraTenant{ID: 10001, Name: "Root", Status: "active"}).Error; err != nil {
+		t.Fatal(err)
 	}
 	wk := &customerWeCom{wecom.UserDetail{UserID: "employee", Name: "员工", Status: 1}}
 	h := NewHandler(cfg, wk, nil, nil, nil, s)
@@ -65,6 +68,14 @@ func TestCustomerWeComOIDCWithoutContactFields(t *testing.T) {
 	var count int64
 	if err := s.DB().Model(&model.WeKnoraUser{}).Count(&count).Error; err != nil || count != 1 {
 		t.Fatalf("user count %d, err %v", count, err)
+	}
+	var user model.WeKnoraUser
+	if err := s.DB().First(&user).Error; err != nil || user.TenantID != 10001 {
+		t.Fatalf("user tenant = %d, err = %v", user.TenantID, err)
+	}
+	role, err := s.GetTenantMembershipRole(context.Background(), user.ID, 10001)
+	if err != nil || role != "contributor" {
+		t.Fatalf("root membership role = %q, err = %v", role, err)
 	}
 	wk.detail.Status = 2
 	response := doPostForm(t, r, "/oidc/token", oidcTokenForm("inactive-code"), nil)
