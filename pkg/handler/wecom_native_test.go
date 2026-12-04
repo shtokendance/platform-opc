@@ -3,6 +3,7 @@ package handler
 import (
 	"context"
 	"net/http"
+	"strings"
 	"testing"
 
 	"weknora-tokendance/config"
@@ -21,6 +22,55 @@ func (w customerWeCom) GetUserInfoByCode(string) (*wecom.OAuthUserResponse, erro
 }
 func (w customerWeCom) GetUserDetailByID(string) (*wecom.UserDetail, error) {
 	return &w.detail, nil
+}
+
+func TestCustomerWeComOIDCWithoutContactFields(t *testing.T) {
+	_, s := setupIntegrationTest(t, newFakeAccountCenter(t), &fakeWecomIdentity{})
+	cfg := &config.Config{
+		GraphQL: config.GraphQLConfig{Mode: "wecom"},
+		WeKnora: config.WeKnoraConfig{BaseURL: "http://weknora.internal"},
+		WeCom:   config.WeComConfig{CorpID: testCorpID},
+		Auth:    config.AuthConfig{Key: testAuthKey},
+		OIDC:    config.OIDCConfig{ClientID: testOIDCClientID, ClientSecret: testOIDCClientSecret},
+	}
+	wk := &customerWeCom{wecom.UserDetail{UserID: "employee", Name: "员工", Status: 1}}
+	h := NewHandler(cfg, wk, nil, nil, nil, s)
+	r := gin.New()
+	r.POST("/oidc/token", h.OIDCToken)
+	r.GET("/oidc/userinfo", h.OIDCUserInfo)
+
+	login := func(code string) string {
+		t.Helper()
+		response := doPostForm(t, r, "/oidc/token", oidcTokenForm(code), nil)
+		if response.Code != http.StatusOK {
+			t.Fatalf("OIDC token: %d %s", response.Code, response.Body)
+		}
+		token := decodeBody(t, response)["access_token"].(string)
+		info := doGet(t, r, "/oidc/userinfo", map[string]string{"Authorization": "Bearer " + token})
+		if info.Code != http.StatusOK {
+			t.Fatalf("OIDC userinfo: %d %s", info.Code, info.Body)
+		}
+		claims := decodeBody(t, info)
+		email, _ := claims["email"].(string)
+		if claims["sub"] != "employee" || !strings.HasSuffix(email, "@wecom.invalid") {
+			t.Fatalf("unexpected OIDC claims: %+v", claims)
+		}
+		return email
+	}
+	email := login("first-code")
+	wk.detail.BizMail = "employee@customer.example"
+	if got := login("second-code"); got != email {
+		t.Fatalf("repeat login email = %q, want %q", got, email)
+	}
+	var count int64
+	if err := s.DB().Model(&model.WeKnoraUser{}).Count(&count).Error; err != nil || count != 1 {
+		t.Fatalf("user count %d, err %v", count, err)
+	}
+	wk.detail.Status = 2
+	response := doPostForm(t, r, "/oidc/token", oidcTokenForm("inactive-code"), nil)
+	if response.Code != http.StatusBadRequest || decodeBody(t, response)["error"] != "invalid_grant" {
+		t.Fatalf("inactive employee token: %d %s", response.Code, response.Body)
+	}
 }
 
 func TestCustomerWeComOIDCAndWorkShareOneIdentity(t *testing.T) {

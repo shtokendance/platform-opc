@@ -81,19 +81,22 @@ func provisionNativeWeComAccount(ctx context.Context, cfg *config.Config, s *sto
 			break
 		}
 	}
-	// In customer mode only an explicitly configured suffix is allowed.
+	// Keep the existing phone-based address when a suffix is configured.
 	phone := strings.TrimPrefix(strings.TrimSpace(profile.Mobile), "+")
 	if email == "" && cfg.Sync.FallbackEmailDomain != "" && wecomMobilePattern.MatchString(phone) {
 		email = phone + "@" + cfg.Sync.FallbackEmailDomain
-	}
-	if email == "" {
-		return identity.ErrNotProvisioned
 	}
 
 	// Both writes are safe to retry across the separate databases. A primary
 	// key derived from the enterprise subject lets a later login complete a
 	// partially provisioned account without matching on email or user name.
 	id := uuid.NewSHA1(uuid.NameSpaceOID, []byte(identity.SourceNativeWeCom+":"+subject)).String()
+	if email == "" {
+		// Knowledge OIDC requires an email lookup key. New WeCom apps can
+		// receive no contact fields, so use a non-deliverable address tied to
+		// the same enterprise subject as the local account.
+		email = id + "@wecom.invalid"
+	}
 	name := strings.Join(strings.Fields(profile.Name), " ")
 	if name == "" {
 		name = "wecom"
