@@ -90,14 +90,8 @@ func resolveAccessSession(cfg *config.Config, s *storage.Storage, c *gin.Context
 		deny(http.StatusUnauthorized, errCodeSessionRevoked, "missing bearer token")
 		return nil, false
 	}
-	claims := jwt.MapClaims{}
-	token, err := jwt.ParseWithClaims(raw, claims, func(t *jwt.Token) (interface{}, error) {
-		if _, ok := t.Method.(*jwt.SigningMethodHMAC); !ok {
-			return nil, errors.New("unexpected signing method")
-		}
-		return []byte(cfg.Auth.Key), nil
-	}, jwt.WithValidMethods([]string{"HS256"}), jwt.WithExpirationRequired())
-	if err != nil || !token.Valid || claims["type"] != "access" {
+	claims, err := parseWorkAccessJWT(cfg, raw)
+	if err != nil || claims["type"] != "access" {
 		if sess, handled := resolveCodeUserSession(ctx, cfg, s, raw, deny); handled {
 			return sess, sess != nil
 		}
@@ -131,6 +125,41 @@ func resolveAccessSession(cfg *config.Config, s *storage.Storage, c *gin.Context
 	return &accessSession{claims: claims, session: session, link: link}, true
 }
 
+func resolveWorkJWTSecret(cfg *config.Config) string {
+	if s := strings.TrimSpace(os.Getenv("WORK_JWT_SECRET")); s != "" {
+		return s
+	}
+	return resolveCodeJWTSecret(cfg)
+}
+
+func parseJWTWithSecret(raw, secret string) (jwt.MapClaims, error) {
+	if strings.TrimSpace(secret) == "" {
+		return nil, errors.New("jwt secret is empty")
+	}
+	claims := jwt.MapClaims{}
+	token, err := jwt.ParseWithClaims(raw, claims, func(t *jwt.Token) (interface{}, error) {
+		if _, ok := t.Method.(*jwt.SigningMethodHMAC); !ok {
+			return nil, errors.New("unexpected signing method")
+		}
+		return []byte(secret), nil
+	}, jwt.WithValidMethods([]string{"HS256"}), jwt.WithExpirationRequired())
+	if err != nil || !token.Valid {
+		return nil, errors.New("invalid jwt token")
+	}
+	return claims, nil
+}
+
+func parseWorkAccessJWT(cfg *config.Config, raw string) (jwt.MapClaims, error) {
+	workSecret := resolveWorkJWTSecret(cfg)
+	if claims, err := parseJWTWithSecret(raw, workSecret); err == nil {
+		return claims, nil
+	}
+	if cfg != nil && cfg.Auth.Key != "" && cfg.Auth.Key != workSecret {
+		return parseJWTWithSecret(raw, cfg.Auth.Key)
+	}
+	return nil, errors.New("invalid access token")
+}
+
 func resolveCodeJWTSecret(cfg *config.Config) string {
 	for _, key := range []string{"CODE_JWT_SECRET", "JWT_SECRET", "WEKNORA_JWT_SECRET"} {
 		if s := strings.TrimSpace(os.Getenv(key)); s != "" {
@@ -155,6 +184,9 @@ func resolveCodeUserSession(ctx context.Context, cfg *config.Config, s *storage.
 		return []byte(codeSecret), nil
 	}, jwt.WithValidMethods([]string{"HS256"}), jwt.WithExpirationRequired())
 	if err != nil || !tok.Valid {
+		return nil, false
+	}
+	if typ, _ := codeClaims["type"].(string); typ != "" {
 		return nil, false
 	}
 	email, _ := codeClaims["email"].(string)

@@ -425,17 +425,24 @@ func (h *IntegrationHandler) issueWorkTokens(c *gin.Context, ctx context.Context
 		h.deny(c, http.StatusInternalServerError, errCodeInternal, "list entitlements failed", "client:"+txn.ClientID, auditTxnDetail(txn))
 		return
 	}
+	email, displayName, wecomID := h.resolveKnowledgeUserProfile(ctx, link.KnowledgeUserID)
 	now := time.Now()
 	sessionID := uuid.NewString()
 	familyID := uuid.NewString()
-	accessJWT, err := h.signPlatformJWT(map[string]interface{}{
-		"sub":  *txn.IdentityLinkID,
-		"sid":  sessionID,
-		"aud":  audienceWork,
-		"type": "access",
-		"exp":  now.Add(accessTokenTTL).Unix(),
-		"iat":  now.Unix(),
-		"jti":  uuid.NewString(),
+	accessJWT, err := h.signAccessJWT(map[string]interface{}{
+		"sub":      *txn.IdentityLinkID,
+		"sid":      sessionID,
+		"aud":      audienceWork,
+		"type":     "access",
+		"exp":      now.Add(accessTokenTTL).Unix(),
+		"iat":      now.Unix(),
+		"jti":      uuid.NewString(),
+		"wecom_id": wecomID,
+		"user_id":  wecomID,
+		"email":    email,
+		"name":     displayName,
+		"team_id":  "workopc",
+		"app":      "workopc",
 	})
 	if err != nil {
 		h.deny(c, http.StatusInternalServerError, errCodeInternal, "sign access token failed", "client:"+txn.ClientID, auditTxnDetail(txn))
@@ -479,7 +486,6 @@ func (h *IntegrationHandler) issueWorkTokens(c *gin.Context, ctx context.Context
 	// 区并初始化上下文（fake 平台一贯带这些字段，真平台此前漏发）。
 	// 真实姓名/邮箱取自 knowledge 用户行（与 code-exchange 同一来源），
 	// work 客户端据此在企业区展示企业身份；解析失败留空串。
-	email, displayName, wecomID := h.resolveKnowledgeUserProfile(ctx, link.KnowledgeUserID)
 	tenantSet := make(map[string]struct{}, len(ents))
 	capSet := make(map[string]struct{}, len(ents))
 	authzVersion := int64(0)
@@ -648,15 +654,22 @@ func (h *IntegrationHandler) Refresh(c *gin.Context) {
 }
 
 func (h *IntegrationHandler) rotateRefresh(c *gin.Context, ctx context.Context, session *model.Session, link *model.IdentityLink, ents []model.ManagedEntitlement, sub string) {
+	email, displayName, wecomID := h.resolveKnowledgeUserProfile(ctx, link.KnowledgeUserID)
 	now := time.Now()
-	accessJWT, err := h.signPlatformJWT(map[string]interface{}{
-		"sub":  session.IdentityLinkID,
-		"sid":  session.SessionID,
-		"aud":  audienceWork,
-		"type": "access",
-		"exp":  now.Add(accessTokenTTL).Unix(),
-		"iat":  now.Unix(),
-		"jti":  uuid.NewString(),
+	accessJWT, err := h.signAccessJWT(map[string]interface{}{
+		"sub":      session.IdentityLinkID,
+		"sid":      session.SessionID,
+		"aud":      audienceWork,
+		"type":     "access",
+		"exp":      now.Add(accessTokenTTL).Unix(),
+		"iat":      now.Unix(),
+		"jti":      uuid.NewString(),
+		"wecom_id": wecomID,
+		"user_id":  wecomID,
+		"email":    email,
+		"name":     displayName,
+		"team_id":  "workopc",
+		"app":      "workopc",
 	})
 	if err != nil {
 		h.deny(c, http.StatusInternalServerError, errCodeInternal, "sign access token failed", session.IdentityLinkID, auditSessionDetail(session))
@@ -689,7 +702,6 @@ func (h *IntegrationHandler) rotateRefresh(c *gin.Context, ctx context.Context, 
 		"subject":    sub,
 	}, c)
 
-	email, displayName, wecomID := h.resolveKnowledgeUserProfile(ctx, link.KnowledgeUserID)
 	tenantSet := make(map[string]struct{}, len(ents))
 	capSet := make(map[string]struct{}, len(ents))
 	authzVersion := session.AuthzVersion
@@ -773,15 +785,22 @@ func (h *IntegrationHandler) Logout(c *gin.Context) {
 		return
 	}
 
-	claims, err := h.parsePlatformJWT(raw)
-	if err != nil {
-		h.deny(c, http.StatusUnauthorized, errCodeSessionRevoked, "invalid token", "anonymous", nil)
-		return
-	}
-	typ, _ := claims["type"].(string)
-	if typ != "refresh" && typ != "access" {
-		h.deny(c, http.StatusUnauthorized, errCodeSessionRevoked, "token type must be access or refresh", "anonymous", nil)
-		return
+	var (
+		claims jwt.MapClaims
+		err    error
+	)
+	if req.RefreshToken != "" {
+		claims, err = h.parsePlatformJWT(req.RefreshToken)
+		if err != nil || claims["type"] != "refresh" {
+			h.deny(c, http.StatusUnauthorized, errCodeSessionRevoked, "invalid token", "anonymous", nil)
+			return
+		}
+	} else {
+		claims, err = h.parseAccessJWT(req.AccessToken)
+		if err != nil || claims["type"] != "access" {
+			h.deny(c, http.StatusUnauthorized, errCodeSessionRevoked, "invalid token", "anonymous", nil)
+			return
+		}
 	}
 	sid, _ := claims["sid"].(string)
 	if sid == "" {
@@ -1111,12 +1130,32 @@ func (h *IntegrationHandler) bearerClaims(c *gin.Context, typ string) (jwt.MapCl
 		h.deny(c, http.StatusUnauthorized, errCodeSessionRevoked, "missing bearer token", "anonymous", nil)
 		return nil, false
 	}
-	claims, err := h.parsePlatformJWT(raw)
+	var (
+		claims jwt.MapClaims
+		err    error
+	)
+	if typ == "access" {
+		claims, err = h.parseAccessJWT(raw)
+	} else {
+		claims, err = h.parsePlatformJWT(raw)
+	}
 	if err != nil || claims["type"] != typ {
 		h.deny(c, http.StatusUnauthorized, errCodeSessionRevoked, "invalid bearer token", "anonymous", nil)
 		return nil, false
 	}
 	return claims, true
+}
+
+func (h *IntegrationHandler) signAccessJWT(claims jwt.MapClaims) (string, error) {
+	secret := resolveWorkJWTSecret(h.cfg)
+	if secret == "" {
+		return "", fmt.Errorf("work jwt secret is not configured")
+	}
+	return jwt.NewWithClaims(jwt.SigningMethodHS256, claims).SignedString([]byte(secret))
+}
+
+func (h *IntegrationHandler) parseAccessJWT(raw string) (jwt.MapClaims, error) {
+	return parseWorkAccessJWT(h.cfg, raw)
 }
 
 // signPlatformJWT 以 Auth.Key 签发平台自有 HS256 JWT。
