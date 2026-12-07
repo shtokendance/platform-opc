@@ -453,3 +453,23 @@ func TestOAuthCallback_MissingEmail_NoPhoneEmailFallback(t *testing.T) {
 		t.Fatalf("expected 403 when email is empty, got %d, body=%s", w.Code, w.Body.String())
 	}
 }
+
+func TestBuildCodeJWTClaims_UnifiedBusinessFields(t *testing.T) {
+	h := &Handler{}
+	claims := h.buildCodeJWTClaims("wecom-123", "user@benlai.com", "Alice", "D01", "Tech", true)
+	if claims["wecom_id"] != "wecom-123" {
+		t.Fatalf("wecom_id = %v, want wecom-123", claims["wecom_id"])
+	}
+	if claims["user_id"] != "wecom-123" {
+		t.Fatalf("user_id = %v, want wecom-123", claims["user_id"])
+	}
+	if claims["team_id"] != "codeopc" {
+		t.Fatalf("team_id = %v, want codeopc", claims["team_id"])
+	}
+	if claims["app"] != "codeopc" {
+		t.Fatalf("app = %v, want codeopc", claims["app"])
+	}
+	if claims["dept_code"] != "D01" || claims["dept_name"] != "Tech" || claims["is_dept_manager"] != true {
+		t.Fatalf("unexpected dept claims: %v", claims)
+	}
+}

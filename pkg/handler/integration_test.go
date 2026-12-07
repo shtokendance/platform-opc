@@ -354,6 +354,19 @@ func parsePlatformClaims(t *testing.T, raw string) jwt.MapClaims {
 	return claims
 }
 
+func parseWorkAccessClaims(t *testing.T, raw string) jwt.MapClaims {
+	t.Helper()
+	claims := jwt.MapClaims{}
+	secret := resolveWorkJWTSecret(nil)
+	tok, err := jwt.ParseWithClaims(raw, claims, func(tk *jwt.Token) (interface{}, error) {
+		return []byte(secret), nil
+	}, jwt.WithValidMethods([]string{"HS256"}))
+	if err != nil || !tok.Valid {
+		t.Fatalf("parse work access token: %v", err)
+	}
+	return claims
+}
+
 func serviceToken(t *testing.T, role adminauth.Role, tenantID uint64) string {
 	t.Helper()
 	raw, err := adminauth.IssueToken([]byte(testAdminKey), "svc-code-backend", role, tenantID, time.Hour)
@@ -465,7 +478,7 @@ func TestIntegrationFlow_WorkDesktopFullChain(t *testing.T) {
 	if access == "" || refresh == "" {
 		t.Fatalf("token response missing tokens: %v", tokenResp)
 	}
-	accessClaims := parsePlatformClaims(t, access)
+	accessClaims := parseWorkAccessClaims(t, access)
 	if accessClaims["sub"] != link.ID || accessClaims["aud"] != "work" || accessClaims["type"] != "access" {
 		t.Fatalf("access claims mismatch: %v", accessClaims)
 	}
@@ -1412,5 +1425,180 @@ func TestIntegrationSession_IncludesWecomID(t *testing.T) {
 	sessionResp := decodeBody(t, sw)
 	if sessionResp["wecom_id"] != "union-wecom-1" {
 		t.Fatalf("session wecom_id = %v, want union-wecom-1", sessionResp["wecom_id"])
+	}
+}
+
+func TestWorkAccessToken_UsesWorkJWTSecretAndUnifiedClaims(t *testing.T) {
+	t.Setenv("WORK_JWT_SECRET", "test-work-jwt-secret")
+	t.Setenv("CODE_JWT_SECRET", "test-code-jwt-secret")
+
+	fac := newFakeAccountCenter(t)
+	wk := &fakeWecomIdentity{}
+	r, s := setupIntegrationTest(t, fac, wk)
+
+	r.GET("/integration/v1/protected-check", func(c *gin.Context) {
+		cfg := &config.Config{Auth: config.AuthConfig{Key: testAuthKey}}
+		sess, ok := resolveAccessSession(cfg, s, c)
+		if !ok {
+			return
+		}
+		c.JSON(http.StatusOK, gin.H{
+			"subject": sess.link.ImmutableSubject,
+			"type":    sess.claims["type"],
+		})
+	})
+
+	fac.setUser("union-wecom-2", "subj-wecom-2")
+	wk.set("union-wecom-2", nil)
+	insertIdentityLink(t, s, "subj-wecom-2", "ku-wecom-2")
+	seedKnowledgeUpstreamUser(t, s, "ku-wecom-2", "10001")
+	if err := s.DB().Model(&model.WeKnoraUser{}).Where("id = ?", "ku-wecom-2").Update("preferences", `{"wecom_userid":"union-wecom-2"}`).Error; err != nil {
+		t.Fatalf("update preferences: %v", err)
+	}
+	insertEntitlement(t, s, "subj-wecom-2", "10001", "doc.read", 1, false)
+
+	const redirectURI = "http://127.0.0.1:5173/callback"
+	aw := doPostJSON(t, r, "/integration/v1/auth/authorize", gin.H{
+		"client_id":      "work-desktop",
+		"redirect_uri":   redirectURI,
+		"state":          "st-work-jwt",
+		"code_challenge": pkceChallenge(testVerifier),
+		"device":         "dev-work-jwt",
+	}, nil)
+	if aw.Code != http.StatusOK {
+		t.Fatalf("authorize = %d, body=%s", aw.Code, aw.Body.String())
+	}
+	cb := doGet(t, r, "/integration/v1/auth/callback?code=wc-code&state=st-work-jwt", nil)
+	if cb.Code != http.StatusFound {
+		t.Fatalf("callback = %d, body=%s", cb.Code, cb.Body.String())
+	}
+	cbLoc, _ := url.Parse(cb.Header().Get("Location"))
+	code := cbLoc.Query().Get("code")
+
+	tw := doPostJSON(t, r, "/integration/v1/auth/token", tokenBody(code, "work-desktop", "dev-work-jwt", "work"), nil)
+	if tw.Code != http.StatusOK {
+		t.Fatalf("token = %d, body=%s", tw.Code, tw.Body.String())
+	}
+	tokenResp := decodeBody(t, tw)
+	access, _ := tokenResp["access_token"].(string)
+	refresh, _ := tokenResp["refresh_token"].(string)
+
+	assertWorkClaims := func(raw string) {
+		t.Helper()
+		claims := jwt.MapClaims{}
+		tok, err := jwt.ParseWithClaims(raw, claims, func(tok *jwt.Token) (interface{}, error) {
+			return []byte("test-work-jwt-secret"), nil
+		}, jwt.WithValidMethods([]string{"HS256"}))
+		if err != nil || !tok.Valid {
+			t.Fatalf("access token verify with WORK_JWT_SECRET failed: %v", err)
+		}
+		if claims["wecom_id"] != "union-wecom-2" {
+			t.Fatalf("wecom_id = %v, want union-wecom-2", claims["wecom_id"])
+		}
+		if claims["user_id"] != "union-wecom-2" {
+			t.Fatalf("user_id = %v, want union-wecom-2", claims["user_id"])
+		}
+		if claims["email"] != "ku-wecom-2@example.com" {
+			t.Fatalf("email = %v, want ku-wecom-2@example.com", claims["email"])
+		}
+		if claims["name"] != "ku-wecom-2" {
+			t.Fatalf("name = %v, want ku-wecom-2", claims["name"])
+		}
+		if claims["team_id"] != "workopc" {
+			t.Fatalf("team_id = %v, want workopc", claims["team_id"])
+		}
+		if claims["app"] != "workopc" {
+			t.Fatalf("app = %v, want workopc", claims["app"])
+		}
+		if claims["aud"] != "work" || claims["type"] != "access" {
+			t.Fatalf("aud/type = %v/%v, want work/access", claims["aud"], claims["type"])
+		}
+		if claims["sub"] == "" || claims["sid"] == "" {
+			t.Fatalf("missing sub/sid in claims: %v", claims)
+		}
+	}
+
+	assertWorkClaims(access)
+
+	if _, err := jwt.Parse(refresh, func(tok *jwt.Token) (interface{}, error) {
+		return []byte("test-work-jwt-secret"), nil
+	}); err == nil {
+		t.Fatalf("refresh token must not verify with WORK_JWT_SECRET")
+	}
+
+	sw := doGet(t, r, "/integration/v1/session", map[string]string{"Authorization": "Bearer " + access})
+	if sw.Code != http.StatusOK {
+		t.Fatalf("session = %d, body=%s", sw.Code, sw.Body.String())
+	}
+	pw := doGet(t, r, "/integration/v1/protected-check", map[string]string{"Authorization": "Bearer " + access})
+	if pw.Code != http.StatusOK {
+		t.Fatalf("protected-check = %d, body=%s", pw.Code, pw.Body.String())
+	}
+
+	rw := doPostJSON(t, r, "/integration/v1/auth/refresh", gin.H{
+		"refresh_token": refresh,
+		"client_id":     "work-desktop",
+		"device":        "dev-work-jwt",
+	}, nil)
+	if rw.Code != http.StatusOK {
+		t.Fatalf("refresh = %d, body=%s", rw.Code, rw.Body.String())
+	}
+	refreshResp := decodeBody(t, rw)
+	newAccess, _ := refreshResp["access_token"].(string)
+	assertWorkClaims(newAccess)
+
+	lw := doPostJSON(t, r, "/integration/v1/auth/logout", gin.H{
+		"access_token": newAccess,
+	}, nil)
+	if lw.Code != http.StatusOK {
+		t.Fatalf("logout with access_token = %d, body=%s", lw.Code, lw.Body.String())
+	}
+
+	swAfter := doGet(t, r, "/integration/v1/session", map[string]string{"Authorization": "Bearer " + newAccess})
+	if swAfter.Code != http.StatusUnauthorized {
+		t.Fatalf("session after logout = %d, want 401", swAfter.Code)
+	}
+	pwAfter := doGet(t, r, "/integration/v1/protected-check", map[string]string{"Authorization": "Bearer " + newAccess})
+	if pwAfter.Code != http.StatusUnauthorized {
+		t.Fatalf("protected-check after logout = %d, want 401", pwAfter.Code)
+	}
+}
+
+func TestWorkAccessToken_FallbackToCodeJWTSecret(t *testing.T) {
+	t.Setenv("WORK_JWT_SECRET", "")
+	t.Setenv("CODE_JWT_SECRET", "shared-code-jwt-secret")
+
+	fac := newFakeAccountCenter(t)
+	wk := &fakeWecomIdentity{}
+	r, s := setupIntegrationTest(t, fac, wk)
+
+	fac.setUser("union-wecom-3", "subj-wecom-3")
+	wk.set("union-wecom-3", nil)
+	insertIdentityLink(t, s, "subj-wecom-3", "ku-wecom-3")
+	seedKnowledgeUpstreamUser(t, s, "ku-wecom-3", "10001")
+	insertEntitlement(t, s, "subj-wecom-3", "10001", "doc.read", 1, false)
+
+	aw := doPostJSON(t, r, "/integration/v1/auth/authorize", gin.H{
+		"client_id":      "work-desktop",
+		"redirect_uri":   "http://127.0.0.1:5173/callback",
+		"state":          "st-work-fallback",
+		"code_challenge": pkceChallenge(testVerifier),
+		"device":         "dev-work-fallback",
+	}, nil)
+	if aw.Code != http.StatusOK {
+		t.Fatalf("authorize = %d, body=%s", aw.Code, aw.Body.String())
+	}
+	cb := doGet(t, r, "/integration/v1/auth/callback?code=wc-code&state=st-work-fallback", nil)
+	cbLoc, _ := url.Parse(cb.Header().Get("Location"))
+	tw := doPostJSON(t, r, "/integration/v1/auth/token", tokenBody(cbLoc.Query().Get("code"), "work-desktop", "dev-work-fallback", "work"), nil)
+	if tw.Code != http.StatusOK {
+		t.Fatalf("token = %d, body=%s", tw.Code, tw.Body.String())
+	}
+	access, _ := decodeBody(t, tw)["access_token"].(string)
+	tok, err := jwt.Parse(access, func(tok *jwt.Token) (interface{}, error) {
+		return []byte("shared-code-jwt-secret"), nil
+	}, jwt.WithValidMethods([]string{"HS256"}))
+	if err != nil || !tok.Valid {
+		t.Fatalf("access token fallback verify with CODE_JWT_SECRET failed: %v", err)
 	}
 }
