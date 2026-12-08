@@ -28,6 +28,7 @@ func (w customerWeCom) GetUserDetailByID(string) (*wecom.UserDetail, error) {
 }
 
 func TestCustomerWeComCodeDefaultDepartment(t *testing.T) {
+	t.Setenv("WORK_JWT_SECRET", "customer-test-work-jwt-secret")
 	for _, tc := range []struct {
 		name      string
 		tenant    uint64
@@ -44,9 +45,11 @@ func TestCustomerWeComCodeDefaultDepartment(t *testing.T) {
 			_, s := setupIntegrationTest(t, newFakeAccountCenter(t), &fakeWecomIdentity{})
 			cfg := &config.Config{
 				GraphQL: config.GraphQLConfig{Mode: "wecom"},
+				Server:  config.ServerConfig{ExternalBaseURL: "http://127.0.0.1:3002"},
 				WeCom:   config.WeComConfig{CorpID: testCorpID},
 				WeKnora: config.WeKnoraConfig{RootTenantID: tc.tenant},
 				Code:    config.CodeConfig{DefaultWorkspaceAdminUserIDs: tc.admins},
+				Auth:    config.AuthConfig{Key: testAuthKey},
 			}
 			wk := customerWeCom{wecom.UserDetail{UserID: "jon.long", Status: 1}}
 			h := NewHandler(cfg, wk, nil, nil, nil, s)
@@ -70,6 +73,26 @@ func TestCustomerWeComCodeDefaultDepartment(t *testing.T) {
 			}
 			if claims["dept_code"] != tc.wantCode || claims["dept_name"] != tc.wantName || claims["is_dept_manager"] != tc.wantAdmin {
 				t.Fatalf("department = %v %v, admin = %v", claims["dept_code"], claims["dept_name"], claims["is_dept_manager"])
+			}
+
+			integration := NewIntegrationHandler(cfg, wk, nil, s, nil)
+			r.POST("/integration/v1/auth/authorize", integration.Authorize)
+			r.GET("/integration/v1/auth/callback", integration.Callback)
+			r.POST("/integration/v1/auth/token", integration.Token)
+			_, code := authorizeCallbackChain(t, r, clientWorkDesktop, "http://127.0.0.1:5173/callback", "native-state", pkceChallenge(testVerifier), "native-device")
+			response := doPostJSON(t, r, "/integration/v1/auth/token", tokenBody(code, clientWorkDesktop, "native-device", audienceWork), nil)
+			if response.Code != http.StatusOK {
+				t.Fatalf("WorkOPC token: %d %s", response.Code, response.Body)
+			}
+			body := decodeBody(t, response)
+			workClaims, err := parseJWTWithSecret(body["access_token"].(string), "customer-test-work-jwt-secret")
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, key := range []string{"wecom_id", "email", "name", "dept_code", "dept_name"} {
+				if workClaims[key] != claims[key] || body[key] != claims[key] {
+					t.Errorf("WorkOPC %s = %v (JWT) / %v (response), want %v (CodeOPC)", key, workClaims[key], body[key], claims[key])
+				}
 			}
 		})
 	}
@@ -160,7 +183,7 @@ func TestCustomerWeComOIDCAndWorkShareOneIdentity(t *testing.T) {
 	if claims.Code != http.StatusOK || decodeBody(t, claims)["email"] != "13800138000@customer.example" {
 		t.Fatalf("userinfo: %d %s", claims.Code, claims.Body)
 	}
-	ih := NewIntegrationHandler(cfg, wk, nil, s)
+	ih := NewIntegrationHandler(cfg, wk, nil, s, nil)
 	r.POST("/integration/v1/auth/authorize", ih.Authorize)
 	r.GET("/integration/v1/auth/callback", ih.Callback)
 	r.POST("/integration/v1/auth/token", ih.Token)
@@ -215,7 +238,7 @@ func TestCustomerWeComRejectsExistingUnlinkedEmailAndInactiveEmployee(t *testing
 			}
 			cfg := &config.Config{GraphQL: config.GraphQLConfig{Mode: "wecom"}, WeCom: config.WeComConfig{CorpID: testCorpID}}
 			wk := customerWeCom{wecom.UserDetail{UserID: "employee", BizMail: "admin@customer.example", Status: status}}
-			ih := NewIntegrationHandler(cfg, wk, nil, s)
+			ih := NewIntegrationHandler(cfg, wk, nil, s, nil)
 			if link, err := ih.resolveLoginIdentity(context.Background(), "employee"); err == nil || link != nil {
 				t.Fatalf("unexpected link %+v, err %v", link, err)
 			}
