@@ -24,7 +24,7 @@ func TestCodeDesktopLoginIncludesDepartmentClaims(t *testing.T) {
 		ac: fakeAC.client(),
 	}
 
-	claims := h.buildCodeJWTClaims("u1", "u1@corp.test", "员工一", "T01", "技术中心", true)
+	claims := h.buildCodeJWTClaims(employeeProfile{wecomID: "u1", email: "u1@corp.test", name: "员工一", deptCode: "T01", deptName: "技术中心"}, true)
 	if claims["dept_code"] != "T01" {
 		t.Fatalf("expected dept_code T01, got %v", claims["dept_code"])
 	}
@@ -456,7 +456,7 @@ func TestOAuthCallback_MissingEmail_NoPhoneEmailFallback(t *testing.T) {
 
 func TestBuildCodeJWTClaims_UnifiedBusinessFields(t *testing.T) {
 	h := &Handler{}
-	claims := h.buildCodeJWTClaims("wecom-123", "user@benlai.com", "Alice", "D01", "Tech", true)
+	claims := h.buildCodeJWTClaims(employeeProfile{wecomID: "wecom-123", email: "user@benlai.com", name: "Alice", deptCode: "D01", deptName: "Tech"}, true)
 	if claims["wecom_id"] != "wecom-123" {
 		t.Fatalf("wecom_id = %v, want wecom-123", claims["wecom_id"])
 	}

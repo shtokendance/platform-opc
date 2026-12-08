@@ -332,7 +332,7 @@ func main() {
 
 	// 客户端认证接口组（TASK-P04 / INT-101）：桌面客户端登录事务、令牌轮换与兑换。
 	// 审计落在平台状态库；错误信封 {error:{code,message,request_id}}。
-	integrationHandler := handler.NewIntegrationHandler(cfg, wecomClient, acClient, storageInstance)
+	integrationHandler := handler.NewIntegrationHandler(cfg, wecomClient, acClient, storageInstance, syncerInstance)
 	v1 := r.Group("/integration/v1")
 	h.RegisterEnterpriseApps(v1)
 	{
