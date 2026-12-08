@@ -19,25 +19,46 @@ import (
 )
 
 type employeeProfile struct {
-	wecomID  string
-	email    string
-	name     string
-	deptCode string
-	deptName string
+	wecomID          string
+	email            string
+	name             string
+	deptCode         string
+	deptName         string
+	hasAccountCenter bool
+	userMobile       string
+	userSysNo        string
+	userName         string
+	employeeID       string
+	userEmail        string
 }
 
 func (p employeeProfile) claims() jwt.MapClaims {
-	return jwt.MapClaims{
+	claims := jwt.MapClaims{
 		"wecom_id":  p.wecomID,
 		"email":     p.email,
 		"name":      p.name,
 		"dept_code": p.deptCode,
 		"dept_name": p.deptName,
 	}
+	if p.hasAccountCenter {
+		claims["user_mobile"] = p.userMobile
+		claims["user_sysno"] = p.userSysNo
+		claims["user_name"] = p.userName
+		claims["employee_id"] = p.employeeID
+		claims["user_email"] = p.userEmail
+	}
+	return claims
 }
 
 func employeeProfileFromAccountCenter(user *accountcenter.SysUser) employeeProfile {
-	return employeeProfileFromWeCom(&wecom.UserDetail{UserID: user.UnionNo, Name: user.UserName, Email: user.Email})
+	profile := employeeProfileFromWeCom(&wecom.UserDetail{UserID: user.UnionNo, Name: user.UserName, Email: user.Email})
+	profile.hasAccountCenter = true
+	profile.userMobile = strings.TrimSpace(user.Mobile)
+	profile.userSysNo = strings.TrimSpace(user.UserNo)
+	profile.userName = strings.TrimSpace(user.UserName)
+	profile.employeeID = strings.TrimSpace(user.EmployeeID)
+	profile.userEmail = strings.TrimSpace(user.Email)
+	return profile
 }
 
 func employeeProfileFromWeCom(detail *wecom.UserDetail) employeeProfile {

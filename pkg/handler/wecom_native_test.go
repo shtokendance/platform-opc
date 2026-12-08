@@ -74,6 +74,11 @@ func TestCustomerWeComCodeDefaultDepartment(t *testing.T) {
 			if claims["dept_code"] != tc.wantCode || claims["dept_name"] != tc.wantName || claims["is_dept_manager"] != tc.wantAdmin {
 				t.Fatalf("department = %v %v, admin = %v", claims["dept_code"], claims["dept_name"], claims["is_dept_manager"])
 			}
+			for _, benlaiKey := range []string{"user_mobile", "user_sysno", "user_name", "employee_id", "user_email"} {
+				if _, exists := claims[benlaiKey]; exists {
+					t.Fatalf("native wecom mode must not inject Benlai claim %q (claims=%v)", benlaiKey, claims)
+				}
+			}
 
 			integration := NewIntegrationHandler(cfg, wk, nil, s, nil)
 			r.POST("/integration/v1/auth/authorize", integration.Authorize)

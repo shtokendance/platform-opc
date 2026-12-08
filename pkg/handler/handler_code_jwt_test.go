@@ -473,3 +473,124 @@ func TestBuildCodeJWTClaims_UnifiedBusinessFields(t *testing.T) {
 		t.Fatalf("unexpected dept claims: %v", claims)
 	}
 }
+
+func TestOAuthCallback_BenlaiCodeJWT_IncludesAccountCenterClaimsAndPreservesConvergedDept(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	acSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Query     string                 `json:"query"`
+			Variables map[string]interface{} `json:"variables"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		w.Header().Set("Content-Type", "application/json")
+		if strings.Contains(req.Query, "GetUserByUnionNo") {
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{
+				"data": map[string]interface{}{
+					"sysUsers": map[string]interface{}{
+						"edges": []map[string]interface{}{
+							{
+								"node": map[string]interface{}{
+									"id":             "u-benlai-1",
+									"userNo":         "SYS001",
+									"userName":       "方敏",
+									"employeeId":     "EMP39327",
+									"mobile":         "18616916005",
+									"email":          "fangmin@benlai.com",
+									"departmentCode": "D002",
+									"unionNo":        "39327",
+									"thirdUserId":    "third_u_1",
+								},
+							},
+						},
+					},
+				},
+			})
+			return
+		}
+		if strings.Contains(req.Query, "GetDepartmentByCode") {
+			code, _ := req.Variables["code"].(string)
+			dept := map[string]interface{}{}
+			if code == "D002" {
+				dept = map[string]interface{}{
+					"id":              "dept-2",
+					"parentCode":      "D001",
+					"departmentCode":  "D002",
+					"departmentName":  "前端组",
+					"departmentLevel": 2,
+				}
+			} else {
+				dept = map[string]interface{}{
+					"id":              "dept-1",
+					"departmentCode":  "D001",
+					"departmentName":  "产品技术中心",
+					"departmentLevel": 1,
+				}
+			}
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{
+				"data": map[string]interface{}{
+					"sysDepartments": map[string]interface{}{
+						"edges": []map[string]interface{}{{"node": dept}},
+					},
+				},
+			})
+			return
+		}
+		w.WriteHeader(http.StatusBadRequest)
+	}))
+	t.Cleanup(acSrv.Close)
+
+	wk := &fakeWecomIdentity{}
+	wk.set("39327", nil)
+
+	h := &Handler{
+		cfg:   &config.Config{GraphQL: config.GraphQLConfig{Mode: "graphql"}},
+		ac:    accountcenter.NewClient(acSrv.URL),
+		wecom: wk,
+	}
+
+	r := gin.New()
+	r.GET("/wecom/callback", h.OAuthCallback)
+
+	w := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/wecom/callback?code=mock_code&state=code-desktop", nil)
+	r.ServeHTTP(w, req)
+
+	if w.Code != http.StatusFound {
+		t.Fatalf("expected 302, got %d, body=%s", w.Code, w.Body.String())
+	}
+	u, err := url.Parse(w.Header().Get("Location"))
+	if err != nil {
+		t.Fatalf("parse location: %v", err)
+	}
+	claims := jwt.MapClaims{}
+	tok, err := jwt.ParseWithClaims(u.Query().Get("token"), claims, func(tok *jwt.Token) (interface{}, error) {
+		return []byte(resolveCodeJWTSecret(h.cfg)), nil
+	}, jwt.WithValidMethods([]string{"HS256"}))
+	if err != nil || !tok.Valid {
+		t.Fatalf("parse jwt failed: %v", err)
+	}
+
+	want := map[string]any{
+		"user_mobile": "18616916005",
+		"user_sysno":  "SYS001",
+		"user_name":   "方敏",
+		"employee_id": "EMP39327",
+		"user_email":  "fangmin@benlai.com",
+		"wecom_id":    "39327",
+		"user_id":     "39327",
+		"email":       "fangmin@benlai.com",
+		"name":        "方敏",
+		"dept_code":   "D001",
+		"dept_name":   "产品技术中心",
+		"team_id":     "codeopc",
+		"app":         "codeopc",
+	}
+	for k, v := range want {
+		if claims[k] != v {
+			t.Fatalf("claim %q = %v, want %v (all=%v)", k, claims[k], v, claims)
+		}
+	}
+	if claims["sub"] == "" || claims["sid"] == "" {
+		t.Fatalf("missing sub/sid in claims: %v", claims)
+	}
+}

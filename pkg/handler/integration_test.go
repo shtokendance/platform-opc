@@ -143,6 +143,12 @@ func (f *fakeAccountCenter) setUser(unionNo, id string) {
 	f.users[unionNo] = &accountcenter.SysUser{ID: id, UnionNo: unionNo, UserName: "员工-" + id, Email: id + "@example.com"}
 }
 
+func (f *fakeAccountCenter) setFullUser(u *accountcenter.SysUser) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.users[u.UnionNo] = u
+}
+
 func (f *fakeAccountCenter) setError(unionNo string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -1661,4 +1667,95 @@ func TestWorkAccessToken_FallbackToCodeJWTSecret(t *testing.T) {
 	if err != nil || !tok.Valid {
 		t.Fatalf("access token fallback verify with CODE_JWT_SECRET failed: %v", err)
 	}
+}
+
+func TestWorkAccessToken_BenlaiAccountCenterClaimsOnIssueAndRefresh(t *testing.T) {
+	t.Setenv("WORK_JWT_SECRET", "test-work-benlai-secret")
+
+	fac := newFakeAccountCenter(t)
+	wk := &fakeWecomIdentity{}
+	r, s := setupIntegrationTest(t, fac, wk)
+
+	fac.setFullUser(&accountcenter.SysUser{
+		ID:             "subj-benlai-work",
+		UnionNo:        "39327",
+		UserNo:         "SYS39327",
+		UserName:       "方敏",
+		EmployeeID:     "EMP39327",
+		Mobile:         "18616916005",
+		Email:          "fangmin@benlai.com",
+		DepartmentCode: "D002",
+	})
+	wk.set("39327", nil)
+	insertIdentityLink(t, s, "subj-benlai-work", "ku-benlai-work")
+	seedKnowledgeUpstreamUser(t, s, "ku-benlai-work", "10001")
+	if err := s.DB().Model(&model.WeKnoraUser{}).Where("id = ?", "ku-benlai-work").Update("preferences", `{"wecom_userid":"39327"}`).Error; err != nil {
+		t.Fatalf("update preferences: %v", err)
+	}
+	insertEntitlement(t, s, "subj-benlai-work", "10001", "doc.read", 1, false)
+
+	aw := doPostJSON(t, r, "/integration/v1/auth/authorize", gin.H{
+		"client_id":      "work-desktop",
+		"redirect_uri":   "http://127.0.0.1:5173/callback",
+		"state":          "st-work-benlai",
+		"code_challenge": pkceChallenge(testVerifier),
+		"device":         "dev-work-benlai",
+	}, nil)
+	if aw.Code != http.StatusOK {
+		t.Fatalf("authorize = %d, body=%s", aw.Code, aw.Body.String())
+	}
+	cb := doGet(t, r, "/integration/v1/auth/callback?code=wc-code&state=st-work-benlai", nil)
+	cbLoc, _ := url.Parse(cb.Header().Get("Location"))
+	tw := doPostJSON(t, r, "/integration/v1/auth/token", tokenBody(cbLoc.Query().Get("code"), "work-desktop", "dev-work-benlai", "work"), nil)
+	if tw.Code != http.StatusOK {
+		t.Fatalf("token = %d, body=%s", tw.Code, tw.Body.String())
+	}
+	tokenResp := decodeBody(t, tw)
+	access, _ := tokenResp["access_token"].(string)
+	refresh, _ := tokenResp["refresh_token"].(string)
+
+	assertBenlaiWorkClaims := func(raw string) {
+		t.Helper()
+		claims := jwt.MapClaims{}
+		tok, err := jwt.ParseWithClaims(raw, claims, func(tok *jwt.Token) (interface{}, error) {
+			return []byte("test-work-benlai-secret"), nil
+		}, jwt.WithValidMethods([]string{"HS256"}))
+		if err != nil || !tok.Valid {
+			t.Fatalf("verify access token failed: %v", err)
+		}
+		want := map[string]any{
+			"user_mobile": "18616916005",
+			"user_sysno":  "SYS39327",
+			"user_name":   "方敏",
+			"employee_id": "EMP39327",
+			"user_email":  "fangmin@benlai.com",
+			"dept_code":   "D002",
+			"wecom_id":    "39327",
+			"user_id":     "39327",
+			"email":       "fangmin@benlai.com",
+			"name":        "方敏",
+			"team_id":     "workopc",
+			"app":         "workopc",
+			"aud":         "work",
+			"type":        "access",
+		}
+		for k, v := range want {
+			if claims[k] != v {
+				t.Fatalf("claim %q = %v, want %v (all=%v)", k, claims[k], v, claims)
+			}
+		}
+	}
+
+	assertBenlaiWorkClaims(access)
+
+	rw := doPostJSON(t, r, "/integration/v1/auth/refresh", gin.H{
+		"refresh_token": refresh,
+		"client_id":     "work-desktop",
+		"device":        "dev-work-benlai",
+	}, nil)
+	if rw.Code != http.StatusOK {
+		t.Fatalf("refresh = %d, body=%s", rw.Code, rw.Body.String())
+	}
+	newAccess, _ := decodeBody(t, rw)["access_token"].(string)
+	assertBenlaiWorkClaims(newAccess)
 }
