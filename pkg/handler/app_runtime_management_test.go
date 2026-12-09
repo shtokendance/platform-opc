@@ -35,8 +35,12 @@ func TestEditRuntimeConfigAllowsDeclaredResourceAndConnectionValues(t *testing.T
 	if err != nil || len(changes) != 3 || next[2].Value != "new-db" || next[3].ResourceID != "" || next[3].Value != "new-value" || !next[4].PreserveOnUpgrade {
 		t.Fatalf("declared protected configuration was not editable: %v", err)
 	}
-	if _, _, err := editRuntimeConfig(current, map[string]string{"UNDECLARED": "new"}); err == nil {
-		t.Error("accepted undeclared configuration")
+	next, changes, err = editRuntimeConfig(current, map[string]string{"CUSTOM_KEY": "new"})
+	if err != nil || len(changes) != 1 || changes["CUSTOM_KEY"] != "new" || next[len(next)-1].Key != "CUSTOM_KEY" || next[len(next)-1].Value != "new" {
+		t.Fatalf("new runtime configuration was not added: %v", err)
+	}
+	if _, _, err := editRuntimeConfig(current, map[string]string{"bad-key": "new"}); err == nil {
+		t.Error("accepted invalid environment variable name")
 	}
 	if _, _, err := editRuntimeConfig(current, map[string]string{"FEATURE_FLAG": ""}); err == nil {
 		t.Error("accepted empty required value")
