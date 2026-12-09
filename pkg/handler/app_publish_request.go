@@ -184,7 +184,7 @@ func appPublishReceipt(version model.AppDeploymentVersion) gin.H {
 	receipt := gin.H{
 		"status": version.Status, "version": version.ReceiptVersion(), "published_version": version.Version,
 		"attempt_id": version.ID, "request_id": version.RequestID, "is_active": version.IsActive,
-		"app_tar_sha256": version.AppTarSHA256, "skill_zip_sha256": version.SkillZipSHA256,
+		"app_tar_sha256":       version.AppTarSHA256,
 		"delivery_plan_sha256": version.DeliveryPlanSHA256,
 		"error_message":        failure, "build_log": version.BuildLog, "retry_safe": false,
 		"created_at":          version.CreatedAt,

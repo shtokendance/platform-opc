@@ -115,8 +115,6 @@ app_deploy:
   intranet_root_domain: "apps.opc.intra"          # 内网泛域名后缀 (*.apps.opc.intra 解析到 deploy-opc IP)
   caprover_url: "http://deploy.opc.intra:3000"    # deploy-opc (CapRover) 管理地址
   caprover_password: "change-me-caprover-password"# deploy-opc 管理密码
-  knowledge_base_url: "http://knowledge.opc.intra:8080" # knowledge-opc API 地址
-  knowledge_admin_token: "change-me-knowledge-token"     # knowledge-opc 技能 Catalog 管理 Token
   online_resources:
     - id: "shared-mysql-main"
       name: "内网公共 MySQL 8.0"

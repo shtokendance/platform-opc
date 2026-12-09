@@ -44,7 +44,6 @@ type CheckSlugResponse struct {
 	Available     bool   `json:"available"`
 	Slug          string `json:"slug"`
 	AppURL        string `json:"app_url"`
-	SkillName     string `json:"skill_name"`
 	Message       string `json:"message,omitempty"`
 	ReservationID string `json:"reservation_id,omitempty"`
 }
@@ -70,10 +69,6 @@ type AppDetailResponse struct {
 	AppConfig            []model.AppConfigItem   `json:"app_config"`
 	ResourceIDs          []string                `json:"resource_ids"`
 	StorageMounts        []model.AppStorageMount `json:"storage_mounts"`
-	SkillName            string                  `json:"skill_name"`
-	SkillZipSHA256       string                  `json:"skill_zip_sha256,omitempty"`
-	CatalogSkillID       string                  `json:"catalog_skill_id"`
-	SkillSynced          bool                    `json:"skill_synced"`
 	BuildLog             string                  `json:"build_log"`
 	ErrorMessage         string                  `json:"error_message"`
 	CreatedBy            string                  `json:"created_by"`
@@ -170,7 +165,7 @@ func (h *Handler) CheckSlug(c *gin.Context) {
 	}
 
 	ctx := c.Request.Context()
-	response := CheckSlugResponse{Slug: slug, AppURL: h.assignedAppURL(slug), SkillName: "app-" + slug}
+	response := CheckSlugResponse{Slug: slug, AppURL: h.assignedAppURL(slug)}
 	if req.ReservationID != "" {
 		owner := c.GetString(appOwnerKey)
 		id, err := uuid.Parse(req.ReservationID)
@@ -212,7 +207,7 @@ func (h *Handler) CheckSlug(c *gin.Context) {
 		}
 		response.Available, err = h.storage.ReserveAppSlug(ctx, &model.DeployedApp{
 			ID: uuid.New(), Slug: slug, Name: name, CreatedBy: owner, Status: model.AppStatusDraft,
-			AppURL: response.AppURL, SkillName: response.SkillName, ReservationID: id.String(),
+			AppURL: response.AppURL, ReservationID: id.String(),
 		}, time.Now())
 		if err != nil {
 			writeErrorEnvelope(c, http.StatusServiceUnavailable, "APP_RESERVATION_UNAVAILABLE", "暂时无法占用应用标识")
@@ -614,34 +609,6 @@ func (h *Handler) PublishApp(c *gin.Context) {
 	}
 	language = storage.NormalizeLanguage(language)
 
-	// 读取上传的 skill.zip
-	skillZipFile, err := c.FormFile("skill_zip")
-	if err != nil {
-		h.unlockDeploySlug(slug)
-		c.JSON(http.StatusBadRequest, gin.H{"error": "skill_zip file is required"})
-		return
-	}
-	zipReader, err := skillZipFile.Open()
-	if err != nil {
-		h.unlockDeploySlug(slug)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "open skill_zip file failed"})
-		return
-	}
-	defer zipReader.Close()
-	zipBytes, err := io.ReadAll(zipReader)
-	if err != nil {
-		h.unlockDeploySlug(slug)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "read skill_zip file failed"})
-		return
-	}
-	clientSkillSHA := strings.ToLower(strings.TrimSpace(c.PostForm("skill_zip_sha256")))
-	actualSkillSHA := fmt.Sprintf("%x", sha256.Sum256(zipBytes))
-	if clientSkillSHA != "" && clientSkillSHA != actualSkillSHA {
-		h.unlockDeploySlug(slug)
-		c.JSON(http.StatusBadRequest, gin.H{"error": fmt.Sprintf("skill_zip_sha256 mismatch: expected %s, got %s", clientSkillSHA, actualSkillSHA)})
-		return
-	}
-
 	deliveryPlan := []byte(c.PostForm("delivery_plan"))
 	if c.GetString(appOwnerKey) != "" && len(deliveryPlan) == 0 {
 		h.unlockDeploySlug(slug)
@@ -663,7 +630,7 @@ func (h *Handler) PublishApp(c *gin.Context) {
 			db := h.storage.DeployDB().WithContext(ctx)
 			var saved appDeliveryRevision
 			if err := db.Where("owner = ? AND slug = ? AND id = ?", owner, slug, deliveryRevisionID).First(&saved).Error; err != nil ||
-				saved.AppSHA != fmt.Sprintf("%x", sha256.Sum256(tarBytes)) || saved.SkillSHA != actualSkillSHA ||
+				saved.AppSHA != fmt.Sprintf("%x", sha256.Sum256(tarBytes)) ||
 				saved.PlanSHA != fmt.Sprintf("%x", sha256.Sum256(deliveryPlan)) {
 				h.unlockDeploySlug(slug)
 				c.JSON(http.StatusConflict, gin.H{"error": "deployment artifacts do not match the archived delivery revision"})
@@ -781,8 +748,6 @@ func (h *Handler) PublishApp(c *gin.Context) {
 		return
 	}
 
-	skillName := fmt.Sprintf("app-%s", slug)
-
 	nextVersion, verErr := h.storage.NextAppVersionNumber(ctx, slug)
 	if verErr != nil {
 		h.unlockDeploySlug(slug)
@@ -795,8 +760,7 @@ func (h *Handler) PublishApp(c *gin.Context) {
 		return
 	}
 
-	// 从 skill.zip 中提取 API 清单、页面清单与持久化存储挂载目录
-	apisSummary, pagesSummary := extractSkillContractSummaries(zipBytes)
+	apisSummary, pagesSummary := deliveryContractSummaries(deliveryPlan)
 	apisSummaryJSON, _ := json.Marshal(apisSummary)
 	pagesSummaryJSON, _ := json.Marshal(pagesSummary)
 
@@ -814,9 +778,6 @@ func (h *Handler) PublishApp(c *gin.Context) {
 			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid storage_mounts json"})
 			return
 		}
-	}
-	if len(deliveryPlan) == 0 && len(storageMounts) == 0 {
-		storageMounts = extractSkillStorageMounts(zipBytes)
 	}
 	if c.GetString(appOwnerKey) != "" {
 		for _, mount := range storageMounts {
@@ -960,7 +921,6 @@ func (h *Handler) PublishApp(c *gin.Context) {
 		AppConfigJSON:     appConfigStr,
 		ResourceIDsJSON:   resourceIDsStr,
 		StorageMountsJSON: storageMountsJSON,
-		SkillName:         skillName,
 		CatalogSkillID:    prevCatalogSkillID,
 		SkillSynced:       prevSkillSynced,
 		BuildLog:          "Deployment job received. Initializing build...",
@@ -989,7 +949,6 @@ func (h *Handler) PublishApp(c *gin.Context) {
 		ResourceIDsJSON:        resourceIDsStr,
 		StorageMountsJSON:      storageMountsJSON,
 		AppTarSize:             int64(len(tarBytes)),
-		SkillZipSize:           int64(len(zipBytes)),
 		APIsSummaryJSON:        string(apisSummaryJSON),
 		PagesSummaryJSON:       string(pagesSummaryJSON),
 		BuildLog:               "Deployment job received. Initializing build...",
@@ -1001,7 +960,7 @@ func (h *Handler) PublishApp(c *gin.Context) {
 		}
 	}
 	attemptPrefix := fmt.Sprintf("apps/%s/attempts/%s", slug, attemptID)
-	if err := h.archivePublishArtifacts(ctx, h.resolveArtifactStore(ctx), verRecord, attemptPrefix, effectiveResources, tarBytes, zipBytes, deliveryPlan); err != nil {
+	if err := h.archivePublishArtifacts(ctx, h.resolveArtifactStore(ctx), verRecord, attemptPrefix, effectiveResources, tarBytes, deliveryPlan); err != nil {
 		h.unlockDeploySlug(slug)
 		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "deployment artifacts could not be archived"})
 		return
@@ -1023,9 +982,9 @@ func (h *Handler) PublishApp(c *gin.Context) {
 
 	// 启动部署流程（当未配置 CapRover 客户端时同步标记状态，避免测试或离线模式下产生异步竞态）
 	if h.caproverClient == nil {
-		h.runDeploymentAsync(verRecord, port, appURL, parsedAppConfig, parsedResourceIDs, storageMounts, tarBytes, zipBytes, deliveryPlan)
+		h.runDeploymentAsync(verRecord, port, appURL, parsedAppConfig, parsedResourceIDs, storageMounts, tarBytes, deliveryPlan)
 	} else {
-		go h.runDeploymentAsync(verRecord, port, appURL, parsedAppConfig, parsedResourceIDs, storageMounts, tarBytes, zipBytes, deliveryPlan)
+		go h.runDeploymentAsync(verRecord, port, appURL, parsedAppConfig, parsedResourceIDs, storageMounts, tarBytes, deliveryPlan)
 	}
 
 	receipt := gin.H{
@@ -1036,9 +995,7 @@ func (h *Handler) PublishApp(c *gin.Context) {
 		"request_id":           requestID,
 		"status":               model.AppStatusBuilding,
 		"app_url":              appURL,
-		"skill_name":           skillName,
 		"app_tar_sha256":       verRecord.AppTarSHA256,
-		"skill_zip_sha256":     verRecord.SkillZipSHA256,
 		"delivery_plan_sha256": verRecord.DeliveryPlanSHA256,
 		"language":             language,
 		"runtime_version":      runtimeVersion,
@@ -1050,8 +1007,7 @@ func (h *Handler) PublishApp(c *gin.Context) {
 	c.JSON(http.StatusAccepted, receipt)
 }
 
-// runDeploymentAsync 在后台执行部署至 deploy-opc 并同步技能至 knowledge-opc
-func (h *Handler) runDeploymentAsync(attempt *model.AppDeploymentVersion, port int, appURL string, appConfigs []model.AppConfigItem, resourceIDs []string, storageMounts []model.AppStorageMount, tarBytes []byte, zipBytes []byte, deliveryPlan ...[]byte) {
+func (h *Handler) runDeploymentAsync(attempt *model.AppDeploymentVersion, port int, appURL string, appConfigs []model.AppConfigItem, resourceIDs []string, storageMounts []model.AppStorageMount, tarBytes []byte, deliveryPlan ...[]byte) {
 	slug := attempt.AppSlug
 	defer h.unlockDeploySlug(slug)
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Minute)
@@ -1061,10 +1017,7 @@ func (h *Handler) runDeploymentAsync(attempt *model.AppDeploymentVersion, port i
 		return
 	}
 	buildTarBytes := buildDeploymentArchive(attempt, tarBytes, storageMounts)
-	artifactReceipt := fmt.Sprintf("[Artifact] app.tar:%x\n[Artifact] skill.zip:%x\n", sha256.Sum256(tarBytes), sha256.Sum256(zipBytes))
-	if attempt.DeliveryPlanSHA256 != "" {
-		artifactReceipt += fmt.Sprintf("[Artifact] delivery.json:%s\n", attempt.DeliveryPlanSHA256)
-	}
+	artifactReceipt := appArtifactReceipt(attempt)
 	if !bytes.Equal(buildTarBytes, tarBytes) {
 		artifactReceipt += fmt.Sprintf("[Artifact-Build] build_app.tar:%x (server_seed_protection=rewritten)\n", sha256.Sum256(buildTarBytes))
 	}
@@ -1162,7 +1115,7 @@ func (h *Handler) runDeploymentAsync(attempt *model.AppDeploymentVersion, port i
 				}
 			}
 			if recovered && restoreErr == nil {
-				receipt := fmt.Sprintf("[Artifact] app.tar:%s\n[Artifact] skill.zip:%s\n", activeVer.AppTarSHA256, activeVer.SkillZipSHA256)
+				receipt := appArtifactReceipt(activeVer)
 				restoreErr = h.storage.ActivateAppVersion(recoveryCtx, activeVer, receipt+"Previous version restored and health checked", activeVer.CatalogSkillID, false)
 				if restoreErr == nil {
 					return
@@ -1285,38 +1238,15 @@ func (h *Handler) runDeploymentAsync(attempt *model.AppDeploymentVersion, port i
 	// 5b. 获取 CapRover 构建产出的镜像名称与内部版本号（供未来秒级回退使用）
 	capVer, deployedImageName, _ := h.caproverClient.GetAppImageInfo(ctx, slug)
 
-	// 6. 同步技能至 knowledge-opc 技能池
-	catalogSkillID := ""
-	skillSynced := false
-	saved, ownerErr := h.storage.GetAppBySlug(ctx, slug)
-	if ownerErr == nil && saved != nil {
-		catalogSkillID = saved.CatalogSkillID
-		skillSynced = saved.SkillSynced
-	}
-	managed := ownerErr != nil || saved == nil || strings.HasPrefix(saved.CreatedBy, managedAppPrefix)
-	// Enterprise app skills are enabled locally only after business verification.
-	// The legacy synchronizer targets a shared catalog, not the caller's tenant.
-	if !managed && h.cfg.AppDeploy.AutoSyncSkill && h.knowledgeSyncer != nil {
-		catID, err := h.knowledgeSyncer.PushAndEnableSkill(ctx, zipBytes)
-		if err != nil {
-			log.Printf("[DeployJob][%s] PushAndEnableSkill warning: %v", slug, err)
-			buildLog += fmt.Sprintf("\n[Warning] Push to knowledge-opc failed: %v", err)
-		} else {
-			catalogSkillID = catID
-			skillSynced = true
-			buildLog += fmt.Sprintf("\n[Success] Pushed to knowledge-opc Catalog ID: %s", catalogSkillID)
-		}
-	}
-
 	// 7. 更新状态为 running 并激活当前版本记录
 	finalRunningLog := artifactReceipt + redactAppRuntimeLogs(buildLog, mergedEnvList)
 	store := h.resolveArtifactStore(ctx)
-	version, err := h.storage.PromoteAppDeployment(ctx, attempt.ID, slug, capVer, deployedImageName, catalogSkillID, finalRunningLog, skillSynced, func(release *model.AppDeploymentVersion) error {
+	version, err := h.storage.PromoteAppDeployment(ctx, attempt.ID, slug, capVer, deployedImageName, "", finalRunningLog, false, func(release *model.AppDeploymentVersion) error {
 		if release.VersionNote == "" {
 			release.VersionNote = fmt.Sprintf("发布版本 (v%d)", release.Version)
 		}
 		prefix := fmt.Sprintf("apps/%s/v%d", slug, release.Version)
-		return h.archivePublishArtifacts(ctx, store, release, prefix, nil, tarBytes, zipBytes, deliveryPlan...)
+		return h.archivePublishArtifacts(ctx, store, release, prefix, nil, tarBytes, deliveryPlan...)
 	})
 	if err != nil {
 		message := fmt.Sprintf("deployment release could not be recorded: %v", err)
@@ -1325,7 +1255,7 @@ func (h *Handler) runDeploymentAsync(attempt *model.AppDeploymentVersion, port i
 	}
 
 	// 8. 若该应用的语言+版本尚未沉淀 Dockerfile 模板，自动提取并存入 deploy-opc 数据库
-	if savedApp, err := h.storage.GetAppBySlug(ctx, slug); !managed && err == nil && savedApp != nil {
+	if savedApp, err := h.storage.GetAppBySlug(ctx, slug); err == nil && savedApp != nil && !strings.HasPrefix(savedApp.CreatedBy, managedAppPrefix) {
 		if tplErr := h.storage.AutoSaveDockerfileTemplateFromApp(ctx, savedApp); tplErr != nil {
 			log.Printf("[DeployJob][%s] AutoSaveDockerfileTemplateFromApp warning: %v", slug, tplErr)
 		}
@@ -1348,20 +1278,12 @@ func (h *Handler) toAppDetailResponse(ctx context.Context, app model.DeployedApp
 	}
 
 	currentVer := app.CurrentVersion
-	var skillZipSHA string
 	// 若当前标记的 current_version 是失败版本且已有成功运行的活跃版本，在详情中展示实际运行的当前版本
 	if app.Status == model.AppStatusRunning && currentVer > 1 {
 		if activeVer, err := h.storage.GetActiveAppVersion(ctx, app.Slug); err == nil && activeVer != nil && activeVer.Version > 0 {
 			currentVer = activeVer.Version
-			skillZipSHA = activeVer.SkillZipSHA256
 		}
 	}
-	if currentVer > 0 && skillZipSHA == "" && h.storage != nil {
-		if verRec, err := h.storage.GetAppVersion(ctx, app.Slug, currentVer); err == nil && verRec != nil {
-			skillZipSHA = verRec.SkillZipSHA256
-		}
-	}
-
 	return AppDetailResponse{
 		ID:                app.ID,
 		Name:              app.Name,
@@ -1377,10 +1299,6 @@ func (h *Handler) toAppDetailResponse(ctx context.Context, app model.DeployedApp
 		AppConfig:         appConfigViews(describeAppConfig(onlineResources, resIDs, configs)),
 		ResourceIDs:       resIDs,
 		StorageMounts:     storageMounts,
-		SkillName:         app.SkillName,
-		SkillZipSHA256:    skillZipSHA,
-		CatalogSkillID:    app.CatalogSkillID,
-		SkillSynced:       app.SkillSynced,
 		BuildLog:          app.BuildLog,
 		ErrorMessage:      app.ErrorMessage,
 		CreatedBy:         app.CreatedBy,
@@ -2336,74 +2254,4 @@ func (h *Handler) AdminDeleteDockerfileTemplate(c *gin.Context) {
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"code": 0, "message": "Dockerfile 模板已删除", "id": id})
-}
-
-// SyncAppSkill POST /api/v1/apps/:slug/sync-skill 手动将应用当前版本的 skill.zip 同步至 OPC 线上平台 (knowledge-opc)
-func (h *Handler) SyncAppSkill(c *gin.Context) {
-	ctx := c.Request.Context()
-	slug := strings.TrimSpace(strings.ToLower(c.Param("slug")))
-	if c.GetString(appOwnerKey) != "" && !h.checkAppOwner(c, slug, false) {
-		return
-	}
-	if h.knowledgeSyncer == nil {
-		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "未配置 knowledge-opc 技能同步服务"})
-		return
-	}
-	app, err := h.storage.GetAppBySlug(ctx, slug)
-	if err != nil {
-		c.JSON(http.StatusNotFound, gin.H{"error": "app not found"})
-		return
-	}
-
-	var ver *model.AppDeploymentVersion
-	if activeVer, err := h.storage.GetActiveAppVersion(ctx, slug); err == nil && activeVer != nil && activeVer.Version > 0 {
-		ver = activeVer
-	} else if app.CurrentVersion > 0 {
-		if currentVer, err := h.storage.GetAppVersion(ctx, slug, app.CurrentVersion); err == nil && currentVer != nil {
-			ver = currentVer
-		}
-	}
-	if ver == nil {
-		c.JSON(http.StatusConflict, gin.H{"error": "当前应用尚无已发布的有效版本，无法同步技能"})
-		return
-	}
-
-	store := h.resolveArtifactStore(ctx)
-	if store == nil {
-		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "制品存储服务不可用，无法读取技能包"})
-		return
-	}
-	zipKey := strings.TrimSpace(ver.SkillZipObjectKey)
-	if zipKey == "" {
-		zipKey = deploy.BuildVersionObjectKey(slug, ver.Version, "skill.zip")
-	}
-	zipBytes, _, err := store.GetObject(ctx, zipKey)
-	if err != nil || len(zipBytes) == 0 {
-		c.JSON(http.StatusNotFound, gin.H{"error": fmt.Sprintf("未找到 v%d 版本的技能包文件", ver.Version)})
-		return
-	}
-
-	catID, err := h.knowledgeSyncer.PushAndEnableSkill(ctx, zipBytes)
-	if err != nil {
-		c.JSON(http.StatusBadGateway, gin.H{"error": fmt.Sprintf("同步技能到 knowledge-opc 失败: %v", err)})
-		return
-	}
-
-	now := time.Now()
-	if err := h.storage.UpdateAppMetadata(ctx, slug, map[string]interface{}{
-		"catalog_skill_id": catID,
-		"skill_synced":     true,
-		"updated_at":       now,
-	}); err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": fmt.Sprintf("更新技能同步状态失败: %v", err)})
-		return
-	}
-
-	c.JSON(http.StatusOK, gin.H{
-		"ok":               true,
-		"slug":             slug,
-		"version":          ver.Version,
-		"catalog_skill_id": catID,
-		"skill_synced":     true,
-	})
 }

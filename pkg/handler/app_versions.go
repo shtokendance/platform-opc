@@ -1,7 +1,6 @@
 package handler
 
 import (
-	"archive/zip"
 	"bytes"
 	"context"
 	"crypto/sha256"
@@ -9,7 +8,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"log"
 	"net/http"
 	"os"
@@ -28,42 +26,38 @@ import (
 
 // AppVersionDetailResponse 单个应用版本详情响应（包含 MinIO 物理文件状态、接口/页面清单与下载入口）
 type AppVersionDetailResponse struct {
-	ConfigRevision    string                  `json:"config_revision,omitempty"`
-	ID                uuid.UUID               `json:"id"`
-	AppSlug           string                  `json:"app_slug"`
-	AppURL            string                  `json:"app_url,omitempty"`
-	Version           int                     `json:"version"`
-	VersionLabel      string                  `json:"version_label"`
-	VersionNote       string                  `json:"version_note"`
-	Status            string                  `json:"status"`
-	IsActive          bool                    `json:"is_active"`
-	CaproverVersion   int                     `json:"caprover_version"`
-	DeployedImageName string                  `json:"deployed_image_name"`
-	ContainerPort     int                     `json:"container_port"`
-	Language          string                  `json:"language"`
-	RuntimeVersion    string                  `json:"runtime_version"`
-	DockerfileContent string                  `json:"dockerfile_content"`
-	AppConfig         []model.AppConfigItem   `json:"app_config"`
-	ResourceIDs       []string                `json:"resource_ids"`
-	StorageMounts     []model.AppStorageMount `json:"storage_mounts"`
-	StorageBucket     string                  `json:"storage_bucket"`
-	AppTarObjectKey   string                  `json:"app_tar_object_key"`
-	AppTarSHA256      string                  `json:"app_tar_sha256"`
-	AppTarSize        int64                   `json:"app_tar_size"`
-	HasAppTar         bool                    `json:"has_app_tar"`
-	SkillZipObjectKey string                  `json:"skill_zip_object_key"`
-	SkillZipSHA256    string                  `json:"skill_zip_sha256"`
-	SkillZipSize      int64                   `json:"skill_zip_size"`
-	HasSkillZip       bool                    `json:"has_skill_zip"`
-	CatalogSkillID    string                  `json:"catalog_skill_id"`
-	APIsSummary       []model.AppAPISummary   `json:"apis_summary"`
-	PagesSummary      []model.AppPageSummary  `json:"pages_summary"`
-	DownloadURLs      map[string]string       `json:"download_urls"`
-	BuildLog          string                  `json:"build_log,omitempty"`
-	ErrorMessage      string                  `json:"error_message,omitempty"`
-	CreatedBy         string                  `json:"created_by"`
-	CreatedAt         time.Time               `json:"created_at"`
-	UpdatedAt         time.Time               `json:"updated_at"`
+	ConfigRevision     string                  `json:"config_revision,omitempty"`
+	ID                 uuid.UUID               `json:"id"`
+	AppSlug            string                  `json:"app_slug"`
+	AppURL             string                  `json:"app_url,omitempty"`
+	Version            int                     `json:"version"`
+	VersionLabel       string                  `json:"version_label"`
+	VersionNote        string                  `json:"version_note"`
+	Status             string                  `json:"status"`
+	IsActive           bool                    `json:"is_active"`
+	CaproverVersion    int                     `json:"caprover_version"`
+	DeployedImageName  string                  `json:"deployed_image_name"`
+	ContainerPort      int                     `json:"container_port"`
+	Language           string                  `json:"language"`
+	RuntimeVersion     string                  `json:"runtime_version"`
+	DockerfileContent  string                  `json:"dockerfile_content"`
+	AppConfig          []model.AppConfigItem   `json:"app_config"`
+	ResourceIDs        []string                `json:"resource_ids"`
+	StorageMounts      []model.AppStorageMount `json:"storage_mounts"`
+	StorageBucket      string                  `json:"storage_bucket"`
+	AppTarObjectKey    string                  `json:"app_tar_object_key"`
+	DeliveryPlanSHA256 string                  `json:"delivery_plan_sha256,omitempty"`
+	AppTarSHA256       string                  `json:"app_tar_sha256"`
+	AppTarSize         int64                   `json:"app_tar_size"`
+	HasAppTar          bool                    `json:"has_app_tar"`
+	APIsSummary        []model.AppAPISummary   `json:"apis_summary"`
+	PagesSummary       []model.AppPageSummary  `json:"pages_summary"`
+	DownloadURLs       map[string]string       `json:"download_urls"`
+	BuildLog           string                  `json:"build_log,omitempty"`
+	ErrorMessage       string                  `json:"error_message,omitempty"`
+	CreatedBy          string                  `json:"created_by"`
+	CreatedAt          time.Time               `json:"created_at"`
+	UpdatedAt          time.Time               `json:"updated_at"`
 }
 
 // RollbackAppVersionRequest 触发应用回退到历史版本的请求体
@@ -167,110 +161,42 @@ func (h *Handler) resolveArtifactStore(ctx context.Context) *deploy.ArtifactStor
 	return store
 }
 
-// extractSkillContractSummaries 从上传的 skill.zip 中解析 references/operations.json，提取该版本的 API 列表与页面列表摘要
-func extractSkillContractSummaries(zipBytes []byte) ([]model.AppAPISummary, []model.AppPageSummary) {
-	apis := make([]model.AppAPISummary, 0)
-	pages := make([]model.AppPageSummary, 0)
-	if len(zipBytes) == 0 {
-		return apis, pages
+func appArtifactReceipt(ver *model.AppDeploymentVersion) string {
+	var receipt strings.Builder
+	if ver.AppTarSHA256 != "" {
+		fmt.Fprintf(&receipt, "[Artifact] app.tar:%s\n", ver.AppTarSHA256)
 	}
-	zr, err := zip.NewReader(bytes.NewReader(zipBytes), int64(len(zipBytes)))
-	if err != nil {
-		return apis, pages
+	if ver.DeliveryPlanSHA256 != "" {
+		fmt.Fprintf(&receipt, "[Artifact] delivery.json:%s\n", ver.DeliveryPlanSHA256)
 	}
-	for _, f := range zr.File {
-		cleanName := strings.TrimPrefix(strings.TrimPrefix(f.Name, "./"), "/")
-		if cleanName == "references/operations.json" || strings.HasSuffix(cleanName, "/operations.json") {
-			rc, openErr := f.Open()
-			if openErr != nil {
-				continue
-			}
-			raw, readErr := io.ReadAll(io.LimitReader(rc, 50*1024*1024))
-			_ = rc.Close()
-			if readErr != nil {
-				continue
-			}
-			var contract struct {
-				APIs []struct {
-					ID      string `json:"id"`
-					Method  string `json:"method"`
-					Path    string `json:"path"`
-					Purpose string `json:"purpose"`
-					Effect  string `json:"effect"`
-				} `json:"apis"`
-				Pages []struct {
-					Path    string `json:"path"`
-					Purpose string `json:"purpose"`
-				} `json:"pages"`
-			}
-			if json.Unmarshal(raw, &contract) == nil {
-				for _, a := range contract.APIs {
-					apis = append(apis, model.AppAPISummary{
-						ID:      a.ID,
-						Method:  a.Method,
-						Path:    a.Path,
-						Purpose: a.Purpose,
-						Effect:  a.Effect,
-					})
-				}
-				for _, p := range contract.Pages {
-					pages = append(pages, model.AppPageSummary{
-						Path:    p.Path,
-						Purpose: p.Purpose,
-					})
-				}
-				return apis, pages
-			}
-		}
+	return receipt.String()
+}
+
+func deliveryContractSummaries(plan []byte) ([]model.AppAPISummary, []model.AppPageSummary) {
+	var delivery struct {
+		Contract struct {
+			APIs  []model.AppAPISummary  `json:"apis"`
+			Pages []model.AppPageSummary `json:"pages"`
+		} `json:"contract"`
+	}
+	_ = json.Unmarshal(plan, &delivery)
+	apis, pages := delivery.Contract.APIs, delivery.Contract.Pages
+	if apis == nil {
+		apis = []model.AppAPISummary{}
+	}
+	if pages == nil {
+		pages = []model.AppPageSummary{}
 	}
 	return apis, pages
 }
 
-// extractSkillStorageMounts 从上传的 skill.zip (references/operations.json) 中提取应用声明的持久化存储挂载目录
-func extractSkillStorageMounts(zipBytes []byte) []model.AppStorageMount {
-	mounts := make([]model.AppStorageMount, 0)
-	if len(zipBytes) == 0 {
-		return mounts
-	}
-	zr, err := zip.NewReader(bytes.NewReader(zipBytes), int64(len(zipBytes)))
-	if err != nil {
-		return mounts
-	}
-	for _, f := range zr.File {
-		cleanName := strings.TrimPrefix(strings.TrimPrefix(f.Name, "./"), "/")
-		if cleanName == "references/operations.json" || strings.HasSuffix(cleanName, "/operations.json") {
-			rc, openErr := f.Open()
-			if openErr != nil {
-				continue
-			}
-			raw, readErr := io.ReadAll(io.LimitReader(rc, 50*1024*1024))
-			_ = rc.Close()
-			if readErr != nil {
-				continue
-			}
-			var contract struct {
-				StorageMounts []model.AppStorageMount `json:"storage_mounts"`
-			}
-			if json.Unmarshal(raw, &contract) == nil && len(contract.StorageMounts) > 0 {
-				return contract.StorageMounts
-			}
-		}
-	}
-	return mounts
-}
-
 // archivePublishArtifacts stores the same bundle under either its attempt or its formal release.
-func (h *Handler) archivePublishArtifacts(ctx context.Context, store *deploy.ArtifactStore, ver *model.AppDeploymentVersion, prefix string, resources []config.OnlineResourceConfig, tarBytes, zipBytes []byte, deliveryPlan ...[]byte) error {
+func (h *Handler) archivePublishArtifacts(ctx context.Context, store *deploy.ArtifactStore, ver *model.AppDeploymentVersion, prefix string, resources []config.OnlineResourceConfig, tarBytes []byte, deliveryPlan ...[]byte) error {
 	ver.StorageBucket = store.Bucket()
 	ver.AppTarSHA256 = fmt.Sprintf("%x", sha256.Sum256(tarBytes))
-	ver.SkillZipSHA256 = fmt.Sprintf("%x", sha256.Sum256(zipBytes))
 	ver.AppTarObjectKey = prefix + "/app.tar"
-	ver.SkillZipObjectKey = prefix + "/skill.zip"
 
 	if err := store.PutObject(ctx, ver.AppTarObjectKey, tarBytes, "application/x-tar"); err != nil {
-		return err
-	}
-	if err := store.PutObject(ctx, ver.SkillZipObjectKey, zipBytes, "application/zip"); err != nil {
 		return err
 	}
 	if strings.TrimSpace(ver.DockerfileContent) != "" {
@@ -281,7 +207,6 @@ func (h *Handler) archivePublishArtifacts(ctx context.Context, store *deploy.Art
 	manifest := map[string]interface{}{
 		"slug": ver.AppSlug, "version": ver.Version, "version_note": ver.VersionNote,
 		"app_tar_sha256": ver.AppTarSHA256, "app_tar_size": len(tarBytes),
-		"skill_zip_sha": ver.SkillZipSHA256, "skill_zip_size": len(zipBytes),
 		"apis_summary": json.RawMessage(ver.APIsSummaryJSON), "pages_summary": json.RawMessage(ver.PagesSummaryJSON),
 		"archived_at": time.Now().UTC().Format(time.RFC3339),
 	}
@@ -333,12 +258,10 @@ func (h *Handler) toAppVersionDetailResponse(ctx context.Context, ver model.AppD
 
 	store := h.resolveArtifactStore(ctx)
 	hasAppTar := ver.AppTarObjectKey != "" && store.ObjectExists(ctx, ver.AppTarObjectKey)
-	hasSkillZip := ver.SkillZipObjectKey != "" && store.ObjectExists(ctx, ver.SkillZipObjectKey)
 
 	basePrefix := fmt.Sprintf("/api/v1/apps/%s/versions/%d/artifacts", ver.AppSlug, ver.Version)
 	downloads := map[string]string{
 		"app.tar":       basePrefix + "/app.tar",
-		"skill.zip":     basePrefix + "/skill.zip",
 		"Dockerfile":    basePrefix + "/Dockerfile",
 		"manifest.json": basePrefix + "/manifest.json",
 	}
@@ -365,42 +288,38 @@ func (h *Handler) toAppVersionDetailResponse(ctx context.Context, ver model.AppD
 	mergedEnv, _ := h.runtimeAppEnvironment(onlineResources, resIDs, configs)
 
 	return AppVersionDetailResponse{
-		ID:                ver.ID,
-		AppSlug:           ver.AppSlug,
-		AppURL:            appURL,
-		Version:           ver.Version,
-		VersionLabel:      fmt.Sprintf("v%d", ver.Version),
-		VersionNote:       ver.VersionNote,
-		Status:            ver.Status,
-		IsActive:          ver.IsActive,
-		CaproverVersion:   ver.CaproverVersion,
-		DeployedImageName: ver.DeployedImageName,
-		ContainerPort:     ver.ContainerPort,
-		Language:          ver.Language,
-		RuntimeVersion:    ver.RuntimeVersion,
-		DockerfileContent: ver.DockerfileContent,
-		AppConfig:         appConfigViews(describeAppConfig(onlineResources, resIDs, configs)),
-		ConfigRevision:    ver.ConfigRevision,
-		ResourceIDs:       resIDs,
-		StorageMounts:     storageMounts,
-		StorageBucket:     bucket,
-		AppTarObjectKey:   ver.AppTarObjectKey,
-		AppTarSHA256:      ver.AppTarSHA256,
-		AppTarSize:        ver.AppTarSize,
-		HasAppTar:         hasAppTar,
-		SkillZipObjectKey: ver.SkillZipObjectKey,
-		SkillZipSHA256:    ver.SkillZipSHA256,
-		SkillZipSize:      ver.SkillZipSize,
-		HasSkillZip:       hasSkillZip,
-		CatalogSkillID:    ver.CatalogSkillID,
-		APIsSummary:       apis,
-		PagesSummary:      pages,
-		DownloadURLs:      downloads,
-		BuildLog:          redactAppRuntimeLogs(ver.BuildLog, mergedEnv),
-		ErrorMessage:      ver.ErrorMessage,
-		CreatedBy:         ver.CreatedBy,
-		CreatedAt:         ver.CreatedAt,
-		UpdatedAt:         ver.UpdatedAt,
+		ID:                 ver.ID,
+		AppSlug:            ver.AppSlug,
+		AppURL:             appURL,
+		Version:            ver.Version,
+		VersionLabel:       fmt.Sprintf("v%d", ver.Version),
+		VersionNote:        ver.VersionNote,
+		Status:             ver.Status,
+		IsActive:           ver.IsActive,
+		CaproverVersion:    ver.CaproverVersion,
+		DeployedImageName:  ver.DeployedImageName,
+		ContainerPort:      ver.ContainerPort,
+		Language:           ver.Language,
+		RuntimeVersion:     ver.RuntimeVersion,
+		DockerfileContent:  ver.DockerfileContent,
+		AppConfig:          appConfigViews(describeAppConfig(onlineResources, resIDs, configs)),
+		ConfigRevision:     ver.ConfigRevision,
+		ResourceIDs:        resIDs,
+		StorageMounts:      storageMounts,
+		StorageBucket:      bucket,
+		AppTarObjectKey:    ver.AppTarObjectKey,
+		AppTarSHA256:       ver.AppTarSHA256,
+		DeliveryPlanSHA256: ver.DeliveryPlanSHA256,
+		AppTarSize:         ver.AppTarSize,
+		HasAppTar:          hasAppTar,
+		APIsSummary:        apis,
+		PagesSummary:       pages,
+		DownloadURLs:       downloads,
+		BuildLog:           redactAppRuntimeLogs(ver.BuildLog, mergedEnv),
+		ErrorMessage:       ver.ErrorMessage,
+		CreatedBy:          ver.CreatedBy,
+		CreatedAt:          ver.CreatedAt,
+		UpdatedAt:          ver.UpdatedAt,
 	}
 }
 
@@ -487,7 +406,7 @@ func (h *Handler) ListAppVersions(c *gin.Context) {
 }
 
 // DownloadAppVersionArtifact GET /api/v1/apps/:slug/versions/:version/artifacts/:filename
-// 通过 platform-opc 网关从底层 MinIO 流式读取并下载指定版本的物理文件（app.tar / skill.zip / Dockerfile / manifest.json）
+// 通过 platform-opc 网关从底层 MinIO 流式读取并下载指定版本的物理文件（app.tar / Dockerfile / manifest.json）
 func (h *Handler) DownloadAppVersionArtifact(c *gin.Context) {
 	ctx := c.Request.Context()
 	slug := strings.TrimSpace(strings.ToLower(c.Param("slug")))
@@ -504,7 +423,6 @@ func (h *Handler) DownloadAppVersionArtifact(c *gin.Context) {
 	filename := strings.TrimSpace(c.Param("filename"))
 	allowed := map[string]bool{
 		"app.tar":                   true,
-		"skill.zip":                 true,
 		"Dockerfile":                true,
 		"manifest.json":             true,
 		"delivery.json":             true,
@@ -534,10 +452,6 @@ func (h *Handler) DownloadAppVersionArtifact(c *gin.Context) {
 		if verRecord.AppTarObjectKey != "" {
 			objectKey = verRecord.AppTarObjectKey
 		}
-	case "skill.zip":
-		if verRecord.SkillZipObjectKey != "" {
-			objectKey = verRecord.SkillZipObjectKey
-		}
 	}
 
 	data, contentType, getErr := store.GetObject(ctx, objectKey)
@@ -556,7 +470,6 @@ func (h *Handler) DownloadAppVersionArtifact(c *gin.Context) {
 				"version":        verRecord.Version,
 				"version_note":   verRecord.VersionNote,
 				"app_tar_sha256": verRecord.AppTarSHA256,
-				"skill_zip_sha":  verRecord.SkillZipSHA256,
 				"apis_summary":   apis,
 				"pages_summary":  pages,
 			}, "", "  ")
@@ -603,8 +516,6 @@ func (h *Handler) DownloadAppVersionArtifact(c *gin.Context) {
 // 原子回退应用至指定的历史版本：
 // 1. 恢复目标版本的环境变量与端口配置；
 // 2. 优先使用 CapRover 历史镜像秒级切换，若镜像已被清理则自动从 MinIO 拉取目标版本 app.tar 重新构建，并等待目标容器和应用域名就绪；
-// 3. 从 MinIO 读取目标版本 skill.zip 推送到 knowledge-opc 技能池覆盖恢复远端技能；
-// 4. 更新数据库当前激活版本与日志回执，返回目标版本详情及 skill.zip 下载地址供客户端同步覆盖本地技能。
 func (h *Handler) RollbackAppVersion(c *gin.Context) {
 	h.storageResourcesMu.RLock()
 	defer h.storageResourcesMu.RUnlock()
@@ -635,10 +546,6 @@ func (h *Handler) RollbackAppVersion(c *gin.Context) {
 	active, activeErr := h.storage.GetActiveAppVersion(ctx, slug)
 	if activeErr != nil && !errors.Is(activeErr, gorm.ErrRecordNotFound) {
 		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "active application version cannot be read"})
-		return
-	}
-	if active != nil && active.DeliveryRevision != uuid.Nil {
-		writeErrorEnvelope(c, http.StatusConflict, "DELIVERY_REVIEW_REQUIRED", "请用应用更新技能核对历史源码和当前数据，再由所选 AI 验收恢复方案")
 		return
 	}
 
@@ -676,10 +583,6 @@ func (h *Handler) RollbackAppVersion(c *gin.Context) {
 	}
 	if targetVer.Status != model.AppStatusRunning {
 		c.JSON(http.StatusBadRequest, gin.H{"error": fmt.Sprintf("版本 v%d 部署未成功 (status=%s)，不支持回退到失败版本", targetVerNum, targetVer.Status)})
-		return
-	}
-	if targetVer.DeliveryRevision != uuid.Nil {
-		writeErrorEnvelope(c, http.StatusConflict, "DELIVERY_REVIEW_REQUIRED", "请用应用更新技能核对历史源码和当前数据，再由所选 AI 验收恢复方案")
 		return
 	}
 
@@ -734,6 +637,14 @@ func (h *Handler) RollbackAppVersion(c *gin.Context) {
 	}
 
 	effectiveResources := h.loadEffectiveOnlineResources(ctx)
+	structuredRollback := targetVer.DeliveryRevision != uuid.Nil || targetVer.DeliveryPlanSHA256 != "" ||
+		(active != nil && (active.DeliveryRevision != uuid.Nil || active.DeliveryPlanSHA256 != ""))
+	if structuredRollback {
+		if err := h.protectExistingDataConfig(app.AppConfigJSON, targetConfigs, effectiveResources, false); err != nil {
+			writeErrorEnvelope(c, http.StatusConflict, "DELIVERY_REVIEW_REQUIRED", fmt.Sprintf("历史版本的配置可能改变当前数据连接。请从此版本源码发起更新，核对数据方案后发布。%v", err))
+			return
+		}
+	}
 	if err := h.checkObjectStorageChange(ctx, slug, targetResIDs); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
@@ -762,12 +673,7 @@ func (h *Handler) RollbackAppVersion(c *gin.Context) {
 	store := h.resolveArtifactStore(ctx)
 	rollbackMode := "metadata_only"
 	var rollbackLog strings.Builder
-	if targetVer.AppTarSHA256 != "" || targetVer.SkillZipSHA256 != "" {
-		rollbackLog.WriteString(fmt.Sprintf("[Artifact] app.tar:%s\n[Artifact] skill.zip:%s\n", targetVer.AppTarSHA256, targetVer.SkillZipSHA256))
-	}
-	if targetVer.DeliveryPlanSHA256 != "" {
-		rollbackLog.WriteString(fmt.Sprintf("[Artifact] delivery.json:%s\n", targetVer.DeliveryPlanSHA256))
-	}
+	rollbackLog.WriteString(appArtifactReceipt(targetVer))
 	rollbackLog.WriteString(fmt.Sprintf("[Rollback] Rolling back %s from v%d to v%d (reason: %s)...\n", slug, app.CurrentVersion, targetVer.Version, strings.TrimSpace(req.Reason)))
 
 	if h.caproverClient != nil {
@@ -806,6 +712,9 @@ func (h *Handler) RollbackAppVersion(c *gin.Context) {
 		if candidateImage != "" {
 			if imgErr := h.caproverClient.DeployExistingImage(rollbackCtx, slug, candidateImage); imgErr == nil {
 				waitLog, waitErr := h.caproverClient.WaitBuildConfigureAndAppReady(rollbackCtx, slug, app.AppURL, postSwitchConfigure, nil)
+				if waitErr == nil && structuredRollback {
+					_, waitErr = h.caproverClient.WaitDeployedAppDomain(rollbackCtx, slug, candidateImage, app.AppURL)
+				}
 				if waitErr == nil {
 					switched = true
 					rollbackMode = "image_switch"
@@ -829,6 +738,10 @@ func (h *Handler) RollbackAppVersion(c *gin.Context) {
 				c.JSON(http.StatusInternalServerError, gin.H{
 					"error": fmt.Sprintf("rollback failed: Docker image %q unavailable and app.tar could not be fetched from MinIO (%v)", candidateImage, tarErr),
 				})
+				return
+			}
+			if targetVer.AppTarSHA256 != "" && fmt.Sprintf("%x", sha256.Sum256(tarBytes)) != targetVer.AppTarSHA256 {
+				c.JSON(http.StatusConflict, gin.H{"error": "历史应用包与版本归档的摘要不一致，无法回退"})
 				return
 			}
 			if tarDf := extractDockerfileFromTar(tarBytes); tarDf != "" && targetVer.DeliveryPlanSHA256 == "" {
@@ -868,28 +781,9 @@ func (h *Handler) RollbackAppVersion(c *gin.Context) {
 		return
 	}
 
-	// 从 MinIO 读取目标版本的 skill.zip 并重新同步覆盖至 knowledge-opc 技能池
-	catalogSkillID := targetVer.CatalogSkillID
-	skillSynced := app.SkillSynced
-	zipKey := targetVer.SkillZipObjectKey
-	if zipKey == "" {
-		zipKey = deploy.BuildVersionObjectKey(slug, targetVer.Version, "skill.zip")
-	}
-	if zipBytes, _, zipErr := store.GetObject(ctx, zipKey); zipErr == nil && len(zipBytes) > 0 {
-		if !strings.HasPrefix(app.CreatedBy, managedAppPrefix) && h.cfg != nil && h.cfg.AppDeploy.AutoSyncSkill && h.knowledgeSyncer != nil {
-			if catID, syncErr := h.knowledgeSyncer.PushAndEnableSkill(ctx, zipBytes); syncErr == nil {
-				catalogSkillID = catID
-				skillSynced = true
-				rollbackLog.WriteString(fmt.Sprintf("[Rollback] Re-pushed v%d skill.zip to knowledge-opc (Catalog ID: %s)\n", targetVer.Version, catID))
-			} else {
-				rollbackLog.WriteString(fmt.Sprintf("[Rollback][Warning] Push v%d skill.zip to knowledge-opc failed: %v\n", targetVer.Version, syncErr))
-			}
-		}
-	}
-
 	mountsJSON, _ := json.Marshal(targetMounts)
 	targetVer.StorageMountsJSON = string(mountsJSON)
-	if err := h.storage.ActivateAppVersion(ctx, targetVer, rollbackLog.String(), catalogSkillID, skillSynced); err != nil {
+	if err := h.storage.ActivateAppVersion(ctx, targetVer, rollbackLog.String(), "", false); err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": fmt.Sprintf("activate target version in db: %v", err)})
 		return
 	}
@@ -901,9 +795,8 @@ func (h *Handler) RollbackAppVersion(c *gin.Context) {
 	updatedApp, _ := h.storage.GetAppBySlug(ctx, slug)
 	var cfgFp string
 	if updatedApp != nil {
-		cfgFp = configFingerprint(*updatedApp, mergedEnvList)
+		cfgFp = h.appView(c, *updatedApp, effectiveResources).ConfigFingerprint
 	}
-	onlineResources := h.loadEffectiveOnlineResources(ctx)
 
 	c.JSON(http.StatusOK, gin.H{
 		"ok":                 true,
@@ -914,11 +807,9 @@ func (h *Handler) RollbackAppVersion(c *gin.Context) {
 		"current_version":    targetVer.Version,
 		"rolled_back_to":     targetVer.Version,
 		"target_version":     targetVer.Version,
-		"skill_zip_sha256":   targetVer.SkillZipSHA256,
 		"rollback_mode":      rollbackMode,
-		"skill_download_url": fmt.Sprintf("/api/v1/apps/%s/versions/%d/artifacts/skill.zip", slug, targetVer.Version),
 		"app_tar_url":        fmt.Sprintf("/api/v1/apps/%s/versions/%d/artifacts/app.tar", slug, targetVer.Version),
-		"version":            h.toAppVersionDetailResponse(ctx, *updatedVer, onlineResources),
+		"version":            h.toAppVersionDetailResponse(ctx, *updatedVer, effectiveResources),
 		"message":            fmt.Sprintf("已成功回退应用 %s 至 v%d", slug, targetVer.Version),
 	})
 }

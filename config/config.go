@@ -72,12 +72,9 @@ type OnlineResourceConfig struct {
 
 type AppDeployConfig struct {
 	EnterpriseDeployResources []string               `yaml:"enterprise_deploy_resources"`
-	AutoSyncSkill       bool                   `yaml:"auto_sync_skill"`       // Explicit opt-in; deployment alone does not publish to the shared skill pool.
 	IntranetRootDomain  string                 `yaml:"intranet_root_domain"`  // e.g. "apps.opc.intra"
 	CaproverURL         string                 `yaml:"caprover_url"`          // e.g. "http://deploy.opc.intra:3000"
 	CaproverPassword    string                 `yaml:"caprover_password"`     // CapRover admin password
-	KnowledgeBaseURL    string                 `yaml:"knowledge_base_url"`    // e.g. "http://knowledge.opc.intra:8080"
-	KnowledgeAdminToken string                 `yaml:"knowledge_admin_token"` // Token for knowledge-opc skills catalog
 	OnlineResources     []OnlineResourceConfig `yaml:"online_resources"`      // Available intranet resources
 }
 
@@ -437,12 +434,6 @@ func LoadConfig(path string) (*Config, error) {
 	}
 	if envCaproverPass := os.Getenv("APP_DEPLOY_CAPROVER_PASSWORD"); envCaproverPass != "" {
 		cfg.AppDeploy.CaproverPassword = envCaproverPass
-	}
-	if envKnowledgeURL := os.Getenv("APP_DEPLOY_KNOWLEDGE_BASE_URL"); envKnowledgeURL != "" {
-		cfg.AppDeploy.KnowledgeBaseURL = envKnowledgeURL
-	}
-	if envKnowledgeToken := os.Getenv("APP_DEPLOY_KNOWLEDGE_ADMIN_TOKEN"); envKnowledgeToken != "" {
-		cfg.AppDeploy.KnowledgeAdminToken = envKnowledgeToken
 	}
 
 	if envMinioEndpoint := os.Getenv("MINIO_ENDPOINT"); envMinioEndpoint != "" {

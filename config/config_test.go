@@ -124,8 +124,6 @@ app_deploy:
   intranet_root_domain: "internal.company.net"
   caprover_url: "http://deploy.internal:3000"
   caprover_password: "initial-password"
-  knowledge_base_url: "http://knowledge.internal:8080"
-  knowledge_admin_token: "init-token"
   online_resources:
     - id: "pg-shared"
       name: "Shared Postgres"
@@ -159,8 +157,6 @@ app_deploy:
 		t.Setenv("APP_DEPLOY_INTRANET_ROOT_DOMAIN", "apps.custom.intra")
 		t.Setenv("APP_DEPLOY_CAPROVER_URL", "http://custom-deploy:3000")
 		t.Setenv("APP_DEPLOY_CAPROVER_PASSWORD", "secret-caprover")
-		t.Setenv("APP_DEPLOY_KNOWLEDGE_BASE_URL", "http://custom-knowledge:8080")
-		t.Setenv("APP_DEPLOY_KNOWLEDGE_ADMIN_TOKEN", "secret-knowledge-token")
 
 		cfg, err := LoadConfig(configPath)
 		if err != nil {
@@ -174,12 +170,6 @@ app_deploy:
 		}
 		if cfg.AppDeploy.CaproverPassword != "secret-caprover" {
 			t.Errorf("expected secret-caprover, got %s", cfg.AppDeploy.CaproverPassword)
-		}
-		if cfg.AppDeploy.KnowledgeBaseURL != "http://custom-knowledge:8080" {
-			t.Errorf("expected http://custom-knowledge:8080, got %s", cfg.AppDeploy.KnowledgeBaseURL)
-		}
-		if cfg.AppDeploy.KnowledgeAdminToken != "secret-knowledge-token" {
-			t.Errorf("expected secret-knowledge-token, got %s", cfg.AppDeploy.KnowledgeAdminToken)
 		}
 	})
 }

@@ -275,7 +275,7 @@ func TestPublishCreatesMissingApplicationPostgresWithManualConfiguration(t *test
 			AppConfigJSON: string(configs), ResourceIDsJSON: "[]", APIsSummaryJSON: "[]", PagesSummaryJSON: "[]"}
 		store := h.resolveArtifactStore(ctx)
 		if err := h.archivePublishArtifacts(ctx, store, &attempt, "apps/"+slug+"/attempts/"+attempt.ID.String(), nil,
-			[]byte("approved archive"), []byte("approved skill"), []byte(`{"format":1,"contract":{}}`)); err != nil {
+			[]byte("approved archive"), []byte(`{"format":1,"contract":{}}`)); err != nil {
 			t.Fatal(err)
 		}
 		if err := h.storage.SavePublishedAppAndVersion(ctx, &app, &attempt); err != nil {

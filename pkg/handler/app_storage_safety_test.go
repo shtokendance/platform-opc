@@ -115,7 +115,7 @@ func TestUpgradeFailureRecoveryAndFailureState(t *testing.T) {
 	h.SetCapRoverClient(capClient)
 
 	h.tryLockDeploySlug("recover-app")
-	h.runDeploymentAsync(v2Ver, 8080, appSrv.URL, nil, nil, nil, []byte("v2-tar"), []byte("v2-zip"))
+	h.runDeploymentAsync(v2Ver, 8080, appSrv.URL, nil, nil, nil, []byte("v2-tar"))
 
 	afterApp, err := h.storage.GetAppBySlug(ctx, "recover-app")
 	if err != nil {
@@ -146,7 +146,7 @@ func TestUpgradeFailureRecoveryAndFailureState(t *testing.T) {
 		t.Fatalf("save v3: %v", err)
 	}
 	h.tryLockDeploySlug("recover-app")
-	h.runDeploymentAsync(v3Ver, 8080, appSrv.URL, nil, nil, nil, []byte("v3-tar"), []byte("v3-zip"))
+	h.runDeploymentAsync(v3Ver, 8080, appSrv.URL, nil, nil, nil, []byte("v3-tar"))
 
 	afterFailedRecovery, err := h.storage.GetAppBySlug(ctx, "recover-app")
 	if err != nil {
@@ -279,7 +279,7 @@ func TestUpgradeSkipsPreBuildRestartAndRollbackPreservesAddedMounts(t *testing.T
 	h.runDeploymentAsync(attempt, 8080, appSrv.URL, nil, nil, []model.AppStorageMount{
 		{Name: "data", ContainerPath: "/app/data"},
 		{Name: "uploads", ContainerPath: "/app/uploads"},
-	}, []byte("v3-tar"), []byte("v3-zip"))
+	}, []byte("v3-tar"))
 	app, err := h.storage.GetAppBySlug(ctx, "up-app")
 	if err != nil || app.CurrentVersion != 3 || app.Status != model.AppStatusRunning {
 		t.Fatalf("expected v3 to become active: %+v, %v", app, err)
@@ -325,6 +325,23 @@ func TestUpgradeSkipsPreBuildRestartAndRollbackPreservesAddedMounts(t *testing.T
 	r.ServeHTTP(wV1, rbV1Req)
 	if wV1.Code != http.StatusOK {
 		t.Fatalf("rollback from v2 (2 mounts) to v1 (1 mount) must succeed, got %d: %s", wV1.Code, wV1.Body.String())
+	}
+	detail := httptest.NewRecorder()
+	r.ServeHTTP(detail, httptest.NewRequest(http.MethodGet, "/api/v1/apps/up-app", nil))
+	var receipt, active struct {
+		ConfigFingerprint string                  `json:"config_fingerprint"`
+		CurrentVersion    int                     `json:"current_version"`
+		StorageMounts     []model.AppStorageMount `json:"storage_mounts"`
+	}
+	if err := json.Unmarshal(wV1.Body.Bytes(), &receipt); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(detail.Body.Bytes(), &active); err != nil {
+		t.Fatal(err)
+	}
+	if detail.Code != http.StatusOK || active.CurrentVersion != 1 || len(active.StorageMounts) != 2 ||
+		receipt.ConfigFingerprint == "" || receipt.ConfigFingerprint != active.ConfigFingerprint {
+		t.Fatalf("rollback configuration receipt differs from the active application: %s; %s", wV1.Body, detail.Body)
 	}
 }
 

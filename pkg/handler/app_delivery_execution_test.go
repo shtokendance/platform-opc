@@ -436,7 +436,7 @@ func testArchivedDelivery(t *testing.T, domainStatus int, failBuild bool) {
 				t.Fatal(err)
 			}
 		}
-		artifacts := map[string][]byte{"app_tar": archive.Bytes(), "skill_zip": []byte("skill fixture")}
+		artifacts := map[string][]byte{"app_tar": archive.Bytes()}
 		if saving {
 			artifacts["delivery_plan"] = []byte(plan)
 		}
