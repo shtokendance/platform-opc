@@ -613,6 +613,9 @@ func (h *Handler) restoreDeliveryVersion(ctx context.Context, previous model.App
 	if err != nil {
 		return err
 	}
+	if previous.DeliveryPlanSHA256 == "" {
+		env = appendStorageMountEnvVars(previous.AppSlug, env, mounts, resources)
+	}
 	client := h.caproverClient
 	if err := client.SetApplicationWriteHold(ctx, previous.AppSlug, true); err != nil {
 		return err
