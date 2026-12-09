@@ -207,7 +207,7 @@
                 <th class="px-2 py-3 text-center">语言与版本</th>
                 <th class="px-3 py-3">访问地址 / 端口</th>
                 <th class="px-2 py-3 text-center">Dockerfile</th>
-                <th class="px-3 py-3">关联技能 / 资源</th>
+                <th class="px-3 py-3">绑定资源</th>
                 <th class="px-3 py-3">管理员</th>
                 <th class="px-3 py-3 pr-5 text-right">操作</th>
               </tr>
@@ -265,7 +265,6 @@
                   <span v-else class="text-slate-400 text-[11px]">未记录</span>
                 </td>
                 <td class="px-3 py-3.5">
-                  <div class="code-font text-slate-700 truncate" :title="app.skill_name || '无技能'">{{ app.skill_name || '无' }}</div>
                   <div class="text-slate-400 text-[11px] mt-0.5 truncate" :title="(app.resource_ids && app.resource_ids.length) ? ('绑定资源: ' + app.resource_ids.join(', ')) : '绑定资源: 无'">
                     资源: <span class="text-slate-600">{{ (app.resource_ids || []).join(', ') || '无' }}</span>
                   </div>
@@ -968,7 +967,7 @@
         <div class="flex items-center justify-between border-b pb-3">
           <div>
             <h3 class="text-base font-bold text-slate-900">应用版本历史与回退管理 — {{ versionsModal.name }} ({{ versionsModal.slug }})</h3>
-            <p class="text-xs text-slate-500">所有版本的 app.tar 与 skill.zip 物理文件均由 platform-opc 归档在 MinIO 对象存储中，支持随时下载或秒级原子回退（容器 + 配置 + 技能）</p>
+            <p class="text-xs text-slate-500">版本应用包归档在 MinIO。回退时恢复对应镜像、配置和挂载。</p>
           </div>
           <div class="flex items-center space-x-2">
             <button @click="fetchAppVersions(versionsModal.slug)" class="px-3 py-1 text-xs rounded bg-slate-100 hover:bg-slate-200 font-medium">🔄 刷新版本</button>
@@ -1026,9 +1025,6 @@
                 <span class="text-slate-400">MinIO 物理制品下载:</span>
                 <a :href="`/admin/api/deploy/apps/${encodeURIComponent(versionsModal.slug)}/versions/${ver.version}/artifacts/app.tar`" class="px-2.5 py-1 rounded border border-slate-300 bg-white hover:bg-slate-50 text-slate-700 code-font">
                   ⬇ app.tar ({{ formatBytes(ver.app_tar_size) }})
-                </a>
-                <a :href="`/admin/api/deploy/apps/${encodeURIComponent(versionsModal.slug)}/versions/${ver.version}/artifacts/skill.zip`" class="px-2.5 py-1 rounded border border-slate-300 bg-white hover:bg-slate-50 text-slate-700 code-font">
-                  ⬇ skill.zip ({{ formatBytes(ver.skill_zip_size) }})
                 </a>
                 <a :href="`/admin/api/deploy/apps/${encodeURIComponent(versionsModal.slug)}/versions/${ver.version}/artifacts/Dockerfile`" class="px-2.5 py-1 rounded border border-slate-300 bg-white hover:bg-slate-50 text-slate-700 code-font">
                   ⬇ Dockerfile
@@ -1530,7 +1526,7 @@
           document.body.removeChild(textarea);
         },
         async deleteApp(app) {
-          const confirmMsg = `【高危操作确认】\n确定彻底删除应用「${app.name}」(${app.slug}) 吗？\n\n执行后系统将级联完成以下操作：\n1. 下线并注销 CapRover 容器与域名路由\n2. 清除 MinIO 对象存储中的所有版本构建包与技能包 (opc-apps/apps/${app.slug}/)\n3. 清除数据库中的应用元数据与全部版本记录\n4. 直接清除应用专属挂载存储\n\n此操作不可撤销，是否继续？`;
+          const confirmMsg = `【高危操作确认】\n确定彻底删除应用「${app.name}」(${app.slug}) 吗？\n\n执行后系统将级联完成以下操作：\n1. 下线并注销 CapRover 容器与域名路由\n2. 清除 MinIO 对象存储中的所有版本部署制品 (opc-apps/apps/${app.slug}/)\n3. 清除数据库中的应用元数据与全部版本记录\n4. 直接清除应用专属挂载存储\n\n此操作不可撤销，是否继续？`;
           if (!confirm(confirmMsg)) return;
           app.isDeleting = true;
           try {
@@ -1638,7 +1634,7 @@
         },
         async rollbackToVersion(ver) {
           const slug = this.versionsModal.slug;
-          if (!confirm(`确定将应用 ${this.versionsModal.name} (${slug}) 回退到 v${ver.version} 吗？\n\n回退将同时恢复该版本的容器镜像（或从 MinIO 的 app.tar 重建）、配置环境变量，并将对应版本的 skill.zip 覆盖回知识库技能池。`)) {
+          if (!confirm(`确定将应用 ${this.versionsModal.name} (${slug}) 回退到 v${ver.version} 吗？\n\n回退将同时恢复该版本的容器镜像（或从 MinIO 的 app.tar 重建）、运行配置和挂载。`)) {
             return;
           }
           this.versionsModal.rollingBack = true;

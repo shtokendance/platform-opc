@@ -47,9 +47,9 @@ func TestDeliveryPlanValidatesVersionAndExactApplicationFiles(t *testing.T) {
 	}
 }
 
-func TestPublishArchivesSkillDeliveryWithExplicitEmptyMounts(t *testing.T) {
+func TestPublishArchivesDeliveryWithoutSkillAndWithExplicitEmptyMounts(t *testing.T) {
 	h, r := setupTestAppHandler(t)
-	const slug = "skill-delivery"
+	const slug = "structured-app"
 	var archive bytes.Buffer
 	tarWriter := tar.NewWriter(&archive)
 	for name, content := range map[string]string{
@@ -66,7 +66,7 @@ func TestPublishArchivesSkillDeliveryWithExplicitEmptyMounts(t *testing.T) {
 	if err := tarWriter.Close(); err != nil {
 		t.Fatal(err)
 	}
-	plan := []byte(`{"format":1,"slug":"skill-delivery","base_version":0,"summary":"deployment","contract":{"slug":"skill-delivery","runtime":{"port":8080},"storage_mounts":[]},"files":[]}`)
+	plan := []byte(`{"format":1,"slug":"structured-app","base_version":0,"summary":"deployment","contract":{"slug":"structured-app","runtime":{"port":8080},"storage_mounts":[],"apis":[{"id":"lookup","method":"GET","path":"/items"}],"pages":[{"path":"/items"}]},"files":[]}`)
 	var body bytes.Buffer
 	form := multipart.NewWriter(&body)
 	for key, value := range map[string]string{"slug": slug, "name": slug, "storage_mounts": "[]", "delivery_plan": string(plan)} {
@@ -74,7 +74,7 @@ func TestPublishArchivesSkillDeliveryWithExplicitEmptyMounts(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	for filename, data := range map[string][]byte{"app_tar": archive.Bytes(), "skill_zip": []byte("test skill")} {
+	for filename, data := range map[string][]byte{"app_tar": archive.Bytes()} {
 		file, err := form.CreateFormFile(filename, filename)
 		if err != nil {
 			t.Fatal(err)
@@ -107,5 +107,14 @@ func TestPublishArchivesSkillDeliveryWithExplicitEmptyMounts(t *testing.T) {
 	data, _, err := h.resolveArtifactStore(t.Context()).GetObject(t.Context(), "apps/"+slug+"/attempts/"+receipt.AttemptID+"/delivery.json")
 	if err != nil || !bytes.Equal(data, plan) {
 		t.Fatalf("archived manifest differs from submitted plan: %v", err)
+	}
+	prefix := "apps/" + slug + "/attempts/" + receipt.AttemptID
+	store := h.resolveArtifactStore(t.Context())
+	if store.ObjectExists(t.Context(), prefix+"/skill.zip") {
+		t.Fatal("deployment created a skill archive")
+	}
+	manifest, _, err := store.GetObject(t.Context(), prefix+"/manifest.json")
+	if err != nil || !bytes.Contains(manifest, []byte(`"id": "lookup"`)) || !bytes.Contains(manifest, []byte(`"pages_summary": [`)) {
+		t.Fatalf("deployment manifest lost the reviewed application metadata: %s (%v)", manifest, err)
 	}
 }

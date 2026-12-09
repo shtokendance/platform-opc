@@ -76,11 +76,6 @@ func (h *Handler) SaveAppDeliveryRevision(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
-	skill, err := readDeliveryUpload(c, "skill_zip", 8<<20)
-	if err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
-		return
-	}
 	var header struct {
 		BaseVersion int `json:"base_version"`
 		Contract    struct {
@@ -104,14 +99,14 @@ func (h *Handler) SaveAppDeliveryRevision(c *gin.Context) {
 	}
 	revision := appDeliveryRevision{
 		Owner: owner, Slug: slug, ID: id, BaseVersion: header.BaseVersion,
-		AppSHA: fmt.Sprintf("%x", sha256.Sum256(app)), SkillSHA: fmt.Sprintf("%x", sha256.Sum256(skill)),
+		AppSHA:  fmt.Sprintf("%x", sha256.Sum256(app)),
 		PlanSHA: fmt.Sprintf("%x", sha256.Sum256(plan)),
 	}
 	db := h.storage.DeployDB().WithContext(ctx)
 	result := db.Where("owner = ? AND slug = ? AND id = ?", owner, slug, id)
 	var saved appDeliveryRevision
 	if err := result.First(&saved).Error; err == nil {
-		if saved.AppSHA != revision.AppSHA || saved.SkillSHA != revision.SkillSHA || saved.PlanSHA != revision.PlanSHA {
+		if saved.AppSHA != revision.AppSHA || saved.PlanSHA != revision.PlanSHA {
 			c.JSON(http.StatusConflict, gin.H{"error": "delivery revision already has different artifacts"})
 			return
 		}
@@ -129,7 +124,6 @@ func (h *Handler) SaveAppDeliveryRevision(c *gin.Context) {
 	}{
 		{"delivery.json", "application/json", plan},
 		{"app.tar", "application/x-tar", app},
-		{"skill.zip", "application/zip", skill},
 	} {
 		if err := store.PutObject(ctx, prefix+"/"+file.name, file.data, file.contentType); err != nil {
 			c.JSON(http.StatusServiceUnavailable, gin.H{"error": "delivery revision artifacts could not be stored"})
@@ -168,7 +162,7 @@ func (h *Handler) DownloadAppDeliveryRevision(c *gin.Context) {
 		return
 	}
 	name := c.Param("filename")
-	expected := map[string]string{"delivery.json": revision.PlanSHA, "app.tar": revision.AppSHA, "skill.zip": revision.SkillSHA}[name]
+	expected := map[string]string{"delivery.json": revision.PlanSHA, "app.tar": revision.AppSHA}[name]
 	if expected == "" {
 		c.JSON(http.StatusNotFound, gin.H{"error": "delivery artifact not found"})
 		return

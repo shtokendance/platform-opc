@@ -336,7 +336,7 @@ func (h *Handler) archiveConfirmedConfig(ctx context.Context, store *deploy.Arti
 	body, err := json.MarshalIndent(map[string]any{
 		"format": 1, "slug": ver.AppSlug, "version": ver.Version, "config_revision": ver.ConfigRevision,
 		"request_id": ver.RequestID, "confirmed_by": ver.CreatedBy, "port": ver.ContainerPort,
-		"app_tar_sha256": ver.AppTarSHA256, "skill_zip_sha256": ver.SkillZipSHA256, "delivery_plan_sha256": ver.DeliveryPlanSHA256,
+		"app_tar_sha256": ver.AppTarSHA256, "delivery_plan_sha256": ver.DeliveryPlanSHA256,
 		"app_config": configs, "storage_mounts": mounts,
 	}, "", "  ")
 	if err != nil {

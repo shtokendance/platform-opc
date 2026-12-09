@@ -1,7 +1,6 @@
 package handler
 
 import (
-	"context"
 	"crypto/subtle"
 	"encoding/base64"
 	"encoding/json"
@@ -46,7 +45,6 @@ type Handler struct {
 	auth            *auth.AuthService
 	storage         *storage.Storage
 	caproverClient  *deploy.CapRoverClient
-	knowledgeSyncer *deploy.KnowledgeSyncer
 	artifactStore   *deploy.ArtifactStore
 	artifactStoreMu sync.Mutex
 
@@ -75,24 +73,6 @@ func NewHandler(cfg *config.Config, wecomClient wecomUserAPI, acClient *accountc
 		capClient = deploy.NewCapRoverClient(cfg.AppDeploy.CaproverURL, cfg.AppDeploy.CaproverPassword, cfg.AppDeploy.IntranetRootDomain)
 	}
 
-	var knowSyncer *deploy.KnowledgeSyncer
-	if cfg.AppDeploy.KnowledgeBaseURL != "" {
-		knowSyncer = deploy.NewKnowledgeSyncer(cfg.AppDeploy.KnowledgeBaseURL, cfg.AppDeploy.KnowledgeAdminToken)
-		if authSvc != nil && storage != nil {
-			knowSyncer.WithTokenProvider(func(ctx context.Context) (string, error) {
-				adminUser, err := storage.GetFirstActiveAdminUser(ctx)
-				if err != nil || adminUser == nil {
-					return "", fmt.Errorf("find active admin user for knowledge sync: %w", err)
-				}
-				accessToken, _, err := authSvc.IssueWeKnoraTokens(ctx, adminUser, adminUser.TenantID)
-				if err != nil {
-					return "", fmt.Errorf("issue knowledge token for admin %s: %w", adminUser.Email, err)
-				}
-				return accessToken, nil
-			})
-		}
-	}
-
 	return &Handler{
 		cfg:               cfg,
 		wecom:             wecomClient,
@@ -101,7 +81,6 @@ func NewHandler(cfg *config.Config, wecomClient wecomUserAPI, acClient *accountc
 		auth:              authSvc,
 		storage:           storage,
 		caproverClient:    capClient,
-		knowledgeSyncer:   knowSyncer,
 		authCodes:         make(map[string]*OIDCAuthSession),
 		activeDeploySlugs: make(map[string]bool),
 	}
@@ -144,11 +123,6 @@ func (h *Handler) SetDockerSocketPath(sockPath string) {
 // SetCapRoverClient 用于单元测试注入模拟的 CapRoverClient
 func (h *Handler) SetCapRoverClient(client *deploy.CapRoverClient) {
 	h.caproverClient = client
-}
-
-// SetKnowledgeSyncer 用于单元测试注入模拟的 KnowledgeSyncer
-func (h *Handler) SetKnowledgeSyncer(syncer *deploy.KnowledgeSyncer) {
-	h.knowledgeSyncer = syncer
 }
 
 // SetArtifactStore 用于单元测试或显式注入 MinIO/S3 ArtifactStore
