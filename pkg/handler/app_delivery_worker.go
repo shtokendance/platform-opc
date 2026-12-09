@@ -586,13 +586,12 @@ func (h *Handler) executeDeliveryCutover(ctx context.Context, attempt *model.App
 		return
 	}
 	tar, _, tarErr := store.GetObject(ctx, attempt.AppTarObjectKey)
-	zip, _, zipErr := store.GetObject(ctx, attempt.SkillZipObjectKey)
-	if tarErr != nil || zipErr != nil || fmt.Sprintf("%x", sha256.Sum256(tar)) != attempt.AppTarSHA256 || fmt.Sprintf("%x", sha256.Sum256(zip)) != attempt.SkillZipSHA256 {
+	if tarErr != nil || fmt.Sprintf("%x", sha256.Sum256(tar)) != attempt.AppTarSHA256 {
 		return
 	}
-	logs := fmt.Sprintf("[Artifact] app.tar:%s\n[Artifact] skill.zip:%s\n[Artifact] delivery.json:%s\n%s", attempt.AppTarSHA256, attempt.SkillZipSHA256, attempt.DeliveryPlanSHA256, attempt.BuildLog)
+	logs := appArtifactReceipt(attempt) + attempt.BuildLog
 	_, err = h.storage.PromoteAppDeployment(ctx, attempt.ID, slug, capVersion, image, "", logs, false, func(release *model.AppDeploymentVersion) error {
-		return h.archivePublishArtifacts(ctx, store, release, fmt.Sprintf("apps/%s/v%d", slug, release.Version), resources, tar, zip, planBytes)
+		return h.archivePublishArtifacts(ctx, store, release, fmt.Sprintf("apps/%s/v%d", slug, release.Version), resources, tar, planBytes)
 	}, base)
 	if err == nil {
 		_ = client.RemoveCandidate(ctx, slug, attempt.ID.String())
@@ -613,6 +612,9 @@ func (h *Handler) restoreDeliveryVersion(ctx context.Context, previous model.App
 	env, err := h.applicationEnvironment(ctx, previous.AppSlug, resources, ids, configs, previous.DeliveryPlanSHA256 != "")
 	if err != nil {
 		return err
+	}
+	if previous.DeliveryPlanSHA256 == "" {
+		env = appendStorageMountEnvVars(previous.AppSlug, env, mounts, resources)
 	}
 	client := h.caproverClient
 	if err := client.SetApplicationWriteHold(ctx, previous.AppSlug, true); err != nil {

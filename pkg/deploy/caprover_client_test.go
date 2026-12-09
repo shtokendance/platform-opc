@@ -243,44 +243,6 @@ func TestCapRoverClient_Flow(t *testing.T) {
 	}
 }
 
-func TestKnowledgeSyncer_PushAndEnableSkill(t *testing.T) {
-	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/api/v1/skills/catalog":
-			json.NewEncoder(w).Encode(map[string]interface{}{
-				"code":    0,
-				"message": "success",
-				"data":    map[string]string{"id": "cat_test_999"},
-			})
-		case "/api/v1/skills/catalog/cat_test_999/install":
-			json.NewEncoder(w).Encode(map[string]interface{}{
-				"code":    0,
-				"message": "success",
-				"data":    map[string]string{"id": "skill_inst_111"},
-			})
-		case "/api/v1/skills/skill_inst_111":
-			json.NewEncoder(w).Encode(map[string]interface{}{
-				"code":    0,
-				"message": "success",
-			})
-		default:
-			http.NotFound(w, r)
-		}
-	}))
-	defer ts.Close()
-
-	syncer := NewKnowledgeSyncer(ts.URL, "admin-token-xyz")
-	ctx := context.Background()
-
-	catID, err := syncer.PushAndEnableSkill(ctx, []byte("fake-skill-zip"))
-	if err != nil {
-		t.Fatalf("PushAndEnableSkill failed: %v", err)
-	}
-	if catID != "cat_test_999" {
-		t.Errorf("expected cat_test_999, got %s", catID)
-	}
-}
-
 func TestCapRoverClient_Status101AndPlaceholderFilter(t *testing.T) {
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
@@ -338,27 +300,6 @@ func TestCapRoverClient_Status101AndPlaceholderFilter(t *testing.T) {
 	}
 	if probeCount < 2 {
 		t.Fatalf("expected placeholder HTML to be rejected on probe 1, got probeCount=%d", probeCount)
-	}
-}
-
-func TestKnowledgeSyncer_ErrorOnUnauthorizedOrUnconfigured(t *testing.T) {
-	ctx := context.Background()
-	unconfigured := NewKnowledgeSyncer("http://localhost:8080", "")
-	if _, err := unconfigured.PushAndEnableSkill(ctx, []byte("zip")); err == nil {
-		t.Fatalf("expected error when token is unconfigured, got nil")
-	}
-
-	ts401 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusUnauthorized)
-		json.NewEncoder(w).Encode(map[string]interface{}{
-			"error": "Unauthorized: invalid or expired token",
-		})
-	}))
-	defer ts401.Close()
-
-	syncer401 := NewKnowledgeSyncer(ts401.URL, "bad-token")
-	if _, err := syncer401.PushAndEnableSkill(ctx, []byte("zip")); err == nil {
-		t.Fatalf("expected error on HTTP 401, got nil")
 	}
 }
 

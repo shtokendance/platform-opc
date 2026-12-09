@@ -1,7 +1,6 @@
 package handler
 
 import (
-	"context"
 	"crypto/subtle"
 	"encoding/base64"
 	"encoding/json"
@@ -12,7 +11,6 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
-	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -47,7 +45,6 @@ type Handler struct {
 	auth            *auth.AuthService
 	storage         *storage.Storage
 	caproverClient  *deploy.CapRoverClient
-	knowledgeSyncer *deploy.KnowledgeSyncer
 	artifactStore   *deploy.ArtifactStore
 	artifactStoreMu sync.Mutex
 
@@ -76,24 +73,6 @@ func NewHandler(cfg *config.Config, wecomClient wecomUserAPI, acClient *accountc
 		capClient = deploy.NewCapRoverClient(cfg.AppDeploy.CaproverURL, cfg.AppDeploy.CaproverPassword, cfg.AppDeploy.IntranetRootDomain)
 	}
 
-	var knowSyncer *deploy.KnowledgeSyncer
-	if cfg.AppDeploy.KnowledgeBaseURL != "" {
-		knowSyncer = deploy.NewKnowledgeSyncer(cfg.AppDeploy.KnowledgeBaseURL, cfg.AppDeploy.KnowledgeAdminToken)
-		if authSvc != nil && storage != nil {
-			knowSyncer.WithTokenProvider(func(ctx context.Context) (string, error) {
-				adminUser, err := storage.GetFirstActiveAdminUser(ctx)
-				if err != nil || adminUser == nil {
-					return "", fmt.Errorf("find active admin user for knowledge sync: %w", err)
-				}
-				accessToken, _, err := authSvc.IssueWeKnoraTokens(ctx, adminUser, adminUser.TenantID)
-				if err != nil {
-					return "", fmt.Errorf("issue knowledge token for admin %s: %w", adminUser.Email, err)
-				}
-				return accessToken, nil
-			})
-		}
-	}
-
 	return &Handler{
 		cfg:               cfg,
 		wecom:             wecomClient,
@@ -102,7 +81,6 @@ func NewHandler(cfg *config.Config, wecomClient wecomUserAPI, acClient *accountc
 		auth:              authSvc,
 		storage:           storage,
 		caproverClient:    capClient,
-		knowledgeSyncer:   knowSyncer,
 		authCodes:         make(map[string]*OIDCAuthSession),
 		activeDeploySlugs: make(map[string]bool),
 	}
@@ -145,11 +123,6 @@ func (h *Handler) SetDockerSocketPath(sockPath string) {
 // SetCapRoverClient 用于单元测试注入模拟的 CapRoverClient
 func (h *Handler) SetCapRoverClient(client *deploy.CapRoverClient) {
 	h.caproverClient = client
-}
-
-// SetKnowledgeSyncer 用于单元测试注入模拟的 KnowledgeSyncer
-func (h *Handler) SetKnowledgeSyncer(syncer *deploy.KnowledgeSyncer) {
-	h.knowledgeSyncer = syncer
 }
 
 // SetArtifactStore 用于单元测试或显式注入 MinIO/S3 ArtifactStore
@@ -258,24 +231,17 @@ func (h *Handler) externalBaseURL() string {
 	return strings.TrimRight(strings.TrimSpace(h.cfg.Server.ExternalBaseURL), "/")
 }
 
-func (h *Handler) buildCodeJWTClaims(userID, email, username, deptCode, deptName string, isDeptManager bool) jwt.MapClaims {
-	userUUID := uuid.NewSHA1(uuid.NameSpaceOID, []byte("code-opc:wecom:"+userID)).String()
-	sid := uuid.New().String()
-	return jwt.MapClaims{
-		"sub":             userUUID,
-		"wecom_id":        userID,
-		"user_id":         userID,
-		"email":           email,
-		"name":            username,
-		"dept_code":       deptCode,
-		"dept_name":       deptName,
-		"is_dept_manager": isDeptManager,
-		"team_id":         "codeopc",
-		"app":             "codeopc",
-		"sid":             sid,
-		"exp":             time.Now().Add(30 * 24 * time.Hour).Unix(),
-		"iat":             time.Now().Unix(),
-	}
+func (h *Handler) buildCodeJWTClaims(employee employeeProfile, isDeptManager bool) jwt.MapClaims {
+	claims := employee.claims()
+	claims["sub"] = uuid.NewSHA1(uuid.NameSpaceOID, []byte("code-opc:wecom:"+employee.wecomID)).String()
+	claims["user_id"] = employee.wecomID
+	claims["is_dept_manager"] = isDeptManager
+	claims["team_id"] = "codeopc"
+	claims["app"] = "codeopc"
+	claims["sid"] = uuid.New().String()
+	claims["exp"] = time.Now().Add(30 * 24 * time.Hour).Unix()
+	claims["iat"] = time.Now().Unix()
+	return claims
 }
 
 // OAuthCallback 企微授权回调接口：
@@ -347,9 +313,8 @@ func (h *Handler) OAuthCallback(c *gin.Context) {
 	}
 
 	var acUser *accountcenter.SysUser
-	var detail *wecom.UserDetail
 	var user *model.WeKnoraUser
-	var email, username string
+	var employee employeeProfile
 	if h.cfg != nil && h.cfg.GraphQL.UsesNativeWeCom() {
 		user, _, err = resolveNativeWeComAccount(ctx, h.cfg, h.wecom, h.storage, userInfo.UserID)
 		if err != nil {
@@ -362,8 +327,8 @@ func (h *Handler) OAuthCallback(c *gin.Context) {
 			c.JSON(status, gin.H{"error": "unable to sign in with this WeCom account"})
 			return
 		}
-		detail = &wecom.UserDetail{UserID: userInfo.UserID}
-		email, username = user.Email, user.Username
+		employee = employeeProfileFromKnowledge(user)
+		employee.wecomID = userInfo.UserID
 	} else {
 		// 2. 从统一账户中心精确获取员工信息 (姓名、官方邮箱、手机号、部门编码)
 		var acErr error
@@ -376,40 +341,20 @@ func (h *Handler) OAuthCallback(c *gin.Context) {
 
 		// 降级兜底：企微原生 user/get（仅当账户中心无此记录时尝试，且绝不拼接假邮箱）
 		if acUser == nil {
-			detail, err = h.wecom.GetUserDetailByID(userInfo.UserID)
+			detail, err := h.wecom.GetUserDetailByID(userInfo.UserID)
 			if err != nil {
 				c.JSON(http.StatusInternalServerError, gin.H{"error": fmt.Sprintf("fetch user detail failed: %v", err)})
 				return
 			}
+			employee = employeeProfileFromWeCom(detail)
 		} else {
-			detail = &wecom.UserDetail{
-				UserID:    acUser.UnionNo,
-				Name:      acUser.UserName,
-				Mobile:    acUser.Mobile,
-				Telephone: acUser.Mobile,
-				Email:     acUser.Email,
-				BizMail:   acUser.Email,
-				Status:    1,
-			}
+			employee = employeeProfileFromAccountCenter(acUser)
 		}
 
-		phone := detail.Mobile
-		if phone == "" {
-			phone = detail.Telephone
-		}
-		email = strings.TrimSpace(detail.BizMail)
-		if email == "" {
-			email = strings.TrimSpace(detail.Email)
-		}
-		if email == "" {
+		if employee.email == "" {
 			log.Printf("[OAuth] User %s has no email in account center/wecom, denying login", userInfo.UserID)
 			c.JSON(http.StatusForbidden, gin.H{"error": "user email not found, please contact administrator"})
 			return
-		}
-
-		username = detail.Name
-		if strings.TrimSpace(username) == "" {
-			username = detail.UserID
 		}
 	}
 
@@ -421,71 +366,8 @@ func (h *Handler) OAuthCallback(c *gin.Context) {
 	if state == "code-desktop" || strings.HasPrefix(state, "code-desktop") || strings.HasPrefix(state, "code-web:") {
 		codeSecret := resolveCodeJWTSecret(h.cfg)
 
-		var targetDept *accountcenter.SysDepartment
-		var directDept *accountcenter.SysDepartment
-		if acUser != nil && acUser.DepartmentCode != "" {
-			if h.syncer != nil {
-				targetDept, _ = h.syncer.FindTargetDepartmentForUser(ctx, acUser.DepartmentCode)
-			}
-			if h.ac != nil {
-				directDept, _ = h.ac.GetDepartmentByCode(ctx, acUser.DepartmentCode)
-			}
-
-			// 如果未命中 WeKnora 预配置空间映射，不阻断登录；
-			// 自适应向上追溯至一级中心或顶级业务部门，由 Multica JIT 动态创建或直接进入工作区
-			if targetDept == nil && directDept != nil && h.ac != nil {
-				curr := directDept
-				for curr != nil {
-					if curr.DepartmentLevel == 1 {
-						targetDept = curr
-						break
-					}
-					if curr.ParentCode == "" || curr.ParentCode == "1000000000000000000" {
-						targetDept = curr
-						break
-					}
-					parent, err := h.ac.GetDepartmentByCode(ctx, curr.ParentCode)
-					if err != nil || parent == nil || parent.DepartmentCode == curr.DepartmentCode {
-						targetDept = curr
-						break
-					}
-					curr = parent
-				}
-				if targetDept == nil {
-					targetDept = directDept
-				}
-			}
-		}
-
-		var deptCode, deptName string
-		isLeader := false
-		if targetDept != nil {
-			deptCode = targetDept.DepartmentCode
-			deptName = targetDept.DepartmentName
-			// 首先检查一级中心主管
-			if targetDept.ThirdManagerID != "" && acUser != nil && acUser.ThirdUserID != "" && targetDept.ThirdManagerID == acUser.ThirdUserID {
-				isLeader = true
-			}
-		} else if directDept != nil {
-			deptCode = directDept.DepartmentCode
-			deptName = directDept.DepartmentName
-		} else if acUser != nil {
-			deptCode = acUser.DepartmentCode
-			deptName = acUser.DepartmentCode
-		} else if h.cfg != nil && h.cfg.GraphQL.UsesNativeWeCom() && user != nil && user.TenantID == 10001 {
-			deptCode = "10001"
-			deptName = "公共工作区"
-			isLeader = slices.Contains(h.cfg.Code.DefaultWorkspaceAdminUserIDs, userInfo.UserID)
-		}
-
-		// 若不是中心主管，检查直属部门主管（层级继承管理权）
-		if !isLeader && directDept != nil && acUser != nil && acUser.ThirdUserID != "" {
-			if directDept.ThirdManagerID != "" && directDept.ThirdManagerID == acUser.ThirdUserID {
-				isLeader = true
-			}
-		}
-
-		claims := h.buildCodeJWTClaims(detail.UserID, email, username, deptCode, deptName, isLeader)
+		isLeader := employee.resolveDepartment(ctx, h.cfg, h.ac, h.syncer, acUser, user)
+		claims := h.buildCodeJWTClaims(employee, isLeader)
 		tokenObj := jwt.NewWithClaims(jwt.SigningMethodHS256, claims)
 		tokenString, signErr := tokenObj.SignedString([]byte(codeSecret))
 		if signErr != nil {
@@ -566,9 +448,9 @@ func (h *Handler) OAuthCallback(c *gin.Context) {
 	}
 
 	if user == nil {
-		user, err = h.storage.GetUserByEmailOrUsername(ctx, email, username)
+		user, err = h.storage.GetUserByEmailOrUsername(ctx, employee.email, employee.name)
 		if err != nil || user == nil {
-			user, _ = h.storage.GetUserByEmailOrUsername(ctx, fmt.Sprintf("%s@wecom.local", strings.ToLower(detail.UserID)), detail.UserID)
+			user, _ = h.storage.GetUserByEmailOrUsername(ctx, fmt.Sprintf("%s@wecom.local", strings.ToLower(employee.wecomID)), employee.wecomID)
 		}
 	}
 	if user == nil {

@@ -104,7 +104,7 @@ func TestEnterpriseAppsSharedCatalogAndOwnerManagement(t *testing.T) {
 	if w := request("DELETE", "/api/v1/apps/owned-app", bobHeaders, ""); w.Code != 403 {
 		t.Fatalf("old route bypassed owner protection: %d", w.Code)
 	}
-	for _, route := range [][2]string{{"PUT", "/owned-app/config"}, {"POST", "/owned-app/rollback"}, {"POST", "/owned-app/sync-skill"}, {"DELETE", "/owned-app"}} {
+	for _, route := range [][2]string{{"PUT", "/owned-app/config"}, {"POST", "/owned-app/rollback"}, {"DELETE", "/owned-app"}} {
 		if w := request(route[0], base+route[1], bobHeaders, "{}"); w.Code != 403 {
 			t.Fatalf("non-owner management %v: %d %s", route, w.Code, w.Body)
 		}

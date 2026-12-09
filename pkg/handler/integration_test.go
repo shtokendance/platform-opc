@@ -79,6 +79,7 @@ type fakeAccountCenter struct {
 	mu     sync.Mutex
 	users  map[string]*accountcenter.SysUser
 	errs   map[string]bool
+	depts  map[string]accountcenter.SysDepartment
 	server *httptest.Server
 }
 
@@ -87,6 +88,7 @@ func newFakeAccountCenter(t *testing.T) *fakeAccountCenter {
 	f := &fakeAccountCenter{
 		users: map[string]*accountcenter.SysUser{},
 		errs:  map[string]bool{},
+		depts: map[string]accountcenter.SysDepartment{},
 	}
 	f.server = httptest.NewServer(http.HandlerFunc(f.handle))
 	t.Cleanup(f.server.Close)
@@ -95,8 +97,10 @@ func newFakeAccountCenter(t *testing.T) *fakeAccountCenter {
 
 func (f *fakeAccountCenter) handle(w http.ResponseWriter, r *http.Request) {
 	var req struct {
+		Query     string
 		Variables struct {
 			UnionNo string `json:"unionNo"`
+			Code    string `json:"code"`
 		} `json:"variables"`
 	}
 	_ = json.NewDecoder(r.Body).Decode(&req)
@@ -104,6 +108,7 @@ func (f *fakeAccountCenter) handle(w http.ResponseWriter, r *http.Request) {
 	f.mu.Lock()
 	user := f.users[req.Variables.UnionNo]
 	isErr := f.errs[req.Variables.UnionNo]
+	dept, hasDept := f.depts[req.Variables.Code]
 	f.mu.Unlock()
 
 	if isErr {
@@ -111,6 +116,13 @@ func (f *fakeAccountCenter) handle(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	edges := make([]map[string]interface{}, 0)
+	if strings.Contains(req.Query, "GetDepartmentByCode") {
+		if hasDept {
+			edges = append(edges, map[string]interface{}{"node": dept})
+		}
+		_ = json.NewEncoder(w).Encode(gin.H{"data": gin.H{"sysDepartments": gin.H{"edges": edges}}})
+		return
+	}
 	if user != nil {
 		edges = append(edges, map[string]interface{}{"node": user})
 	}
@@ -129,6 +141,12 @@ func (f *fakeAccountCenter) setUser(unionNo, id string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.users[unionNo] = &accountcenter.SysUser{ID: id, UnionNo: unionNo, UserName: "员工-" + id, Email: id + "@example.com"}
+}
+
+func (f *fakeAccountCenter) setFullUser(u *accountcenter.SysUser) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.users[u.UnionNo] = u
 }
 
 func (f *fakeAccountCenter) setError(unionNo string) {
@@ -180,7 +198,8 @@ func setupIntegrationTest(t *testing.T, fac *fakeAccountCenter, wk *fakeWecomIde
 		Admin:   config.AdminConfig{Key: testAdminKey},
 		Auth:    config.AuthConfig{Key: testAuthKey},
 	}
-	ih := NewIntegrationHandler(cfg, wk, fac.client(), s)
+	directory := fac.client()
+	ih := NewIntegrationHandler(cfg, wk, directory, s, syncer.NewSyncer(cfg, nil, directory, s))
 	h := NewHandler(cfg, nil, nil, nil, nil, s) // 仅复用 LoginRedirect 旧入口
 
 	r := gin.New()
@@ -1449,13 +1468,43 @@ func TestWorkAccessToken_UsesWorkJWTSecretAndUnifiedClaims(t *testing.T) {
 	})
 
 	fac.setUser("union-wecom-2", "subj-wecom-2")
+	fac.users["union-wecom-2"].DepartmentCode = "RD-1"
+	fac.depts["RD-1"] = accountcenter.SysDepartment{DepartmentCode: "RD-1", DepartmentName: "研发一组", ParentCode: "TECH", DepartmentLevel: 2}
+	fac.depts["TECH"] = accountcenter.SysDepartment{DepartmentCode: "TECH", DepartmentName: "技术中心", DepartmentLevel: 1}
 	wk.set("union-wecom-2", nil)
-	insertIdentityLink(t, s, "subj-wecom-2", "ku-wecom-2")
+	link := insertIdentityLink(t, s, "subj-wecom-2", "ku-wecom-2")
 	seedKnowledgeUpstreamUser(t, s, "ku-wecom-2", "10001")
 	if err := s.DB().Model(&model.WeKnoraUser{}).Where("id = ?", "ku-wecom-2").Update("preferences", `{"wecom_userid":"union-wecom-2"}`).Error; err != nil {
 		t.Fatalf("update preferences: %v", err)
 	}
 	insertEntitlement(t, s, "subj-wecom-2", "10001", "doc.read", 1, false)
+
+	codeHandler := NewHandler(&config.Config{}, wk, fac.client(), nil, nil, s)
+	r.GET("/wecom/callback", codeHandler.OAuthCallback)
+	codeResponse := doGet(t, r, "/wecom/callback?code=wc-code&state=code-desktop", nil)
+	if codeResponse.Code != http.StatusFound {
+		t.Fatalf("CodeOPC callback = %d, body=%s", codeResponse.Code, codeResponse.Body.String())
+	}
+	codeRedirect, err := url.Parse(codeResponse.Header().Get("Location"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	codeClaims, err := parseJWTWithSecret(codeRedirect.Query().Get("token"), "test-code-jwt-secret")
+	if err != nil {
+		t.Fatalf("CodeOPC token: %v", err)
+	}
+	wantEmployeeClaims := map[string]string{
+		"wecom_id":  "union-wecom-2",
+		"email":     "subj-wecom-2@example.com",
+		"name":      "员工-subj-wecom-2",
+		"dept_code": "TECH",
+		"dept_name": "技术中心",
+	}
+	for key, want := range wantEmployeeClaims {
+		if codeClaims[key] != want {
+			t.Errorf("CodeOPC %s = %v, want %q", key, codeClaims[key], want)
+		}
+	}
 
 	const redirectURI = "http://127.0.0.1:5173/callback"
 	aw := doPostJSON(t, r, "/integration/v1/auth/authorize", gin.H{
@@ -1492,17 +1541,13 @@ func TestWorkAccessToken_UsesWorkJWTSecretAndUnifiedClaims(t *testing.T) {
 		if err != nil || !tok.Valid {
 			t.Fatalf("access token verify with WORK_JWT_SECRET failed: %v", err)
 		}
-		if claims["wecom_id"] != "union-wecom-2" {
-			t.Fatalf("wecom_id = %v, want union-wecom-2", claims["wecom_id"])
+		for key, want := range wantEmployeeClaims {
+			if claims[key] != want || claims[key] != codeClaims[key] {
+				t.Errorf("WorkOPC claim %s = %v, want %q matching CodeOPC", key, claims[key], want)
+			}
 		}
 		if claims["user_id"] != "union-wecom-2" {
 			t.Fatalf("user_id = %v, want union-wecom-2", claims["user_id"])
-		}
-		if claims["email"] != "ku-wecom-2@example.com" {
-			t.Fatalf("email = %v, want ku-wecom-2@example.com", claims["email"])
-		}
-		if claims["name"] != "ku-wecom-2" {
-			t.Fatalf("name = %v, want ku-wecom-2", claims["name"])
 		}
 		if claims["team_id"] != "workopc" {
 			t.Fatalf("team_id = %v, want workopc", claims["team_id"])
@@ -1513,12 +1558,21 @@ func TestWorkAccessToken_UsesWorkJWTSecretAndUnifiedClaims(t *testing.T) {
 		if claims["aud"] != "work" || claims["type"] != "access" {
 			t.Fatalf("aud/type = %v/%v, want work/access", claims["aud"], claims["type"])
 		}
-		if claims["sub"] == "" || claims["sid"] == "" {
-			t.Fatalf("missing sub/sid in claims: %v", claims)
+		if claims["sub"] != link.ID || claims["sub"] == codeClaims["sub"] || claims["sid"] == "" {
+			t.Fatalf("unexpected WorkOPC sub/sid: %v/%v", claims["sub"], claims["sid"])
+		}
+	}
+	assertEmployeeResponse := func(stage string, body map[string]interface{}) {
+		t.Helper()
+		for key, want := range wantEmployeeClaims {
+			if body[key] != want {
+				t.Errorf("%s %s = %v, want %q", stage, key, body[key], want)
+			}
 		}
 	}
 
 	assertWorkClaims(access)
+	assertEmployeeResponse("login", tokenResp)
 
 	if _, err := jwt.Parse(refresh, func(tok *jwt.Token) (interface{}, error) {
 		return []byte("test-work-jwt-secret"), nil
@@ -1530,6 +1584,7 @@ func TestWorkAccessToken_UsesWorkJWTSecretAndUnifiedClaims(t *testing.T) {
 	if sw.Code != http.StatusOK {
 		t.Fatalf("session = %d, body=%s", sw.Code, sw.Body.String())
 	}
+	assertEmployeeResponse("session", decodeBody(t, sw))
 	pw := doGet(t, r, "/integration/v1/protected-check", map[string]string{"Authorization": "Bearer " + access})
 	if pw.Code != http.StatusOK {
 		t.Fatalf("protected-check = %d, body=%s", pw.Code, pw.Body.String())
@@ -1546,6 +1601,17 @@ func TestWorkAccessToken_UsesWorkJWTSecretAndUnifiedClaims(t *testing.T) {
 	refreshResp := decodeBody(t, rw)
 	newAccess, _ := refreshResp["access_token"].(string)
 	assertWorkClaims(newAccess)
+	assertEmployeeResponse("refresh", refreshResp)
+
+	fac.setError("union-wecom-2")
+	fallbackResponse := doGet(t, r, "/integration/v1/session", map[string]string{"Authorization": "Bearer " + newAccess})
+	if fallbackResponse.Code != http.StatusOK {
+		t.Fatalf("session while account center is offline = %d, body=%s", fallbackResponse.Code, fallbackResponse.Body.String())
+	}
+	fallback := decodeBody(t, fallbackResponse)
+	if fallback["wecom_id"] != "union-wecom-2" || fallback["email"] != "ku-wecom-2@example.com" || fallback["name"] != "ku-wecom-2" {
+		t.Errorf("session should use the stored employee profile during directory outage: %v", fallback)
+	}
 
 	lw := doPostJSON(t, r, "/integration/v1/auth/logout", gin.H{
 		"access_token": newAccess,
@@ -1601,4 +1667,95 @@ func TestWorkAccessToken_FallbackToCodeJWTSecret(t *testing.T) {
 	if err != nil || !tok.Valid {
 		t.Fatalf("access token fallback verify with CODE_JWT_SECRET failed: %v", err)
 	}
+}
+
+func TestWorkAccessToken_BenlaiAccountCenterClaimsOnIssueAndRefresh(t *testing.T) {
+	t.Setenv("WORK_JWT_SECRET", "test-work-benlai-secret")
+
+	fac := newFakeAccountCenter(t)
+	wk := &fakeWecomIdentity{}
+	r, s := setupIntegrationTest(t, fac, wk)
+
+	fac.setFullUser(&accountcenter.SysUser{
+		ID:             "subj-benlai-work",
+		UnionNo:        "39327",
+		UserNo:         "SYS39327",
+		UserName:       "方敏",
+		EmployeeID:     "EMP39327",
+		Mobile:         "18616916005",
+		Email:          "fangmin@benlai.com",
+		DepartmentCode: "D002",
+	})
+	wk.set("39327", nil)
+	insertIdentityLink(t, s, "subj-benlai-work", "ku-benlai-work")
+	seedKnowledgeUpstreamUser(t, s, "ku-benlai-work", "10001")
+	if err := s.DB().Model(&model.WeKnoraUser{}).Where("id = ?", "ku-benlai-work").Update("preferences", `{"wecom_userid":"39327"}`).Error; err != nil {
+		t.Fatalf("update preferences: %v", err)
+	}
+	insertEntitlement(t, s, "subj-benlai-work", "10001", "doc.read", 1, false)
+
+	aw := doPostJSON(t, r, "/integration/v1/auth/authorize", gin.H{
+		"client_id":      "work-desktop",
+		"redirect_uri":   "http://127.0.0.1:5173/callback",
+		"state":          "st-work-benlai",
+		"code_challenge": pkceChallenge(testVerifier),
+		"device":         "dev-work-benlai",
+	}, nil)
+	if aw.Code != http.StatusOK {
+		t.Fatalf("authorize = %d, body=%s", aw.Code, aw.Body.String())
+	}
+	cb := doGet(t, r, "/integration/v1/auth/callback?code=wc-code&state=st-work-benlai", nil)
+	cbLoc, _ := url.Parse(cb.Header().Get("Location"))
+	tw := doPostJSON(t, r, "/integration/v1/auth/token", tokenBody(cbLoc.Query().Get("code"), "work-desktop", "dev-work-benlai", "work"), nil)
+	if tw.Code != http.StatusOK {
+		t.Fatalf("token = %d, body=%s", tw.Code, tw.Body.String())
+	}
+	tokenResp := decodeBody(t, tw)
+	access, _ := tokenResp["access_token"].(string)
+	refresh, _ := tokenResp["refresh_token"].(string)
+
+	assertBenlaiWorkClaims := func(raw string) {
+		t.Helper()
+		claims := jwt.MapClaims{}
+		tok, err := jwt.ParseWithClaims(raw, claims, func(tok *jwt.Token) (interface{}, error) {
+			return []byte("test-work-benlai-secret"), nil
+		}, jwt.WithValidMethods([]string{"HS256"}))
+		if err != nil || !tok.Valid {
+			t.Fatalf("verify access token failed: %v", err)
+		}
+		want := map[string]any{
+			"user_mobile": "18616916005",
+			"user_sysno":  "SYS39327",
+			"user_name":   "方敏",
+			"employee_id": "EMP39327",
+			"user_email":  "fangmin@benlai.com",
+			"dept_code":   "D002",
+			"wecom_id":    "39327",
+			"user_id":     "39327",
+			"email":       "fangmin@benlai.com",
+			"name":        "方敏",
+			"team_id":     "workopc",
+			"app":         "workopc",
+			"aud":         "work",
+			"type":        "access",
+		}
+		for k, v := range want {
+			if claims[k] != v {
+				t.Fatalf("claim %q = %v, want %v (all=%v)", k, claims[k], v, claims)
+			}
+		}
+	}
+
+	assertBenlaiWorkClaims(access)
+
+	rw := doPostJSON(t, r, "/integration/v1/auth/refresh", gin.H{
+		"refresh_token": refresh,
+		"client_id":     "work-desktop",
+		"device":        "dev-work-benlai",
+	}, nil)
+	if rw.Code != http.StatusOK {
+		t.Fatalf("refresh = %d, body=%s", rw.Code, rw.Body.String())
+	}
+	newAccess, _ := decodeBody(t, rw)["access_token"].(string)
+	assertBenlaiWorkClaims(newAccess)
 }

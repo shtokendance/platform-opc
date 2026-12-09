@@ -171,7 +171,6 @@ func (h *Handler) RegisterEnterpriseAppRoutes(apps *gin.RouterGroup) {
 	apps.POST("/:slug/runtime-management", h.StartAppRuntimeManagement)
 	apps.POST("/:slug/recheck", h.requireAppOwner, h.RecheckAppHealth)
 	apps.POST("/:slug/verify", h.requireAppOwner, h.RecheckAppHealth)
-	apps.POST("/:slug/sync-skill", h.requireAppOwner, h.SyncAppSkill)
 	apps.POST("/:slug/rollback", h.requireAppOwner, h.RollbackAppVersion)
 	apps.PUT("/:slug/config", h.requireAppOwner, h.UpdateAppConfig)
 	apps.DELETE("/:slug", h.requireAppCreator, h.AdminDeleteDeployApp)

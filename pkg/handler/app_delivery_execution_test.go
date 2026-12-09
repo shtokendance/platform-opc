@@ -436,7 +436,7 @@ func testArchivedDelivery(t *testing.T, domainStatus int, failBuild bool) {
 				t.Fatal(err)
 			}
 		}
-		artifacts := map[string][]byte{"app_tar": archive.Bytes(), "skill_zip": []byte("skill fixture")}
+		artifacts := map[string][]byte{"app_tar": archive.Bytes()}
 		if saving {
 			artifacts["delivery_plan"] = []byte(plan)
 		}
@@ -815,5 +815,88 @@ func TestStartupFailureSummaryUsesTheContainerError(t *testing.T) {
 	}
 	if summary := summarizeContainerStartupFailure("runtime is starting normally"); summary != "" {
 		t.Fatalf("unexpected startup failure: %q", summary)
+	}
+}
+
+func TestRestoreDeliveryVersionPreservesLegacyMountEnvVars(t *testing.T) {
+	h, _ := setupTestAppHandler(t)
+	const slug = "legacy-app"
+	const image = "img-captain-legacy-app:1"
+	mountsJSON, err := json.Marshal([]model.AppStorageMount{{
+		Name:          "data",
+		Kind:          "state-data",
+		ContainerPath: "/app/data",
+		VolumeName:    "opc-app-legacy-app-data",
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacyVer := model.AppDeploymentVersion{
+		ID:                uuid.New(),
+		AppSlug:           slug,
+		Version:           1,
+		ContainerPort:     8080,
+		DeployedImageName: image,
+		AppConfigJSON:     "[]",
+		ResourceIDsJSON:   "[]",
+		StorageMountsJSON: string(mountsJSON),
+	}
+	var updatedEnvVars []struct {
+		Key   string `json:"key"`
+		Value string `json:"value"`
+	}
+	cap := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v2/login":
+			fmt.Fprint(w, `{"status":100,"data":{"token":"fixture"}}`)
+		case "/api/v2/user/system/application-storage/":
+			fmt.Fprint(w, `{"status":100,"data":{"volumeRoots":[]}}`)
+		case "/api/v2/user/apps/runtime/" + slug + "/write-hold":
+			fmt.Fprint(w, `{"status":100,"data":{"held":true}}`)
+		case "/api/v2/user/apps/appDefinitions/update":
+			var body struct {
+				EnvVars []struct {
+					Key   string `json:"key"`
+					Value string `json:"value"`
+				} `json:"envVars"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				t.Errorf("decode update body: %v", err)
+			}
+			updatedEnvVars = body.EnvVars
+			fmt.Fprint(w, `{"status":100}`)
+		case "/api/v2/user/apps/appData/" + slug + "/":
+			fmt.Fprint(w, `{"status":100}`)
+		case "/api/v2/user/apps/runtime/" + slug:
+			fmt.Fprintf(w, `{"status":100,"data":{"desiredInstances":1,"currentTasks":[{"image":%q,"state":"running"}]}}`, image)
+		default:
+			t.Errorf("unexpected CapRover path: %s %s", r.Method, r.URL.Path)
+			http.NotFound(w, r)
+		}
+	}))
+	defer cap.Close()
+	client := deploy.NewCapRoverClient(cap.URL, "fixture", "apps.example.test")
+	client.ProbeInterval = 10 * time.Millisecond
+	h.SetCapRoverClient(client)
+	if err := h.restoreDeliveryVersion(t.Context(), legacyVer); err != nil {
+		t.Fatalf("restoreDeliveryVersion failed: %v", err)
+	}
+	wantEnv := appendStorageMountEnvVars(slug, nil, []model.AppStorageMount{{
+		Name:          "data",
+		Kind:          "state-data",
+		ContainerPath: "/app/data",
+		VolumeName:    "opc-app-legacy-app-data",
+	}}, nil)
+	if len(wantEnv) == 0 {
+		t.Fatal("expected legacy mount env vars to be generated")
+	}
+	gotKeys := make(map[string]string, len(updatedEnvVars))
+	for _, item := range updatedEnvVars {
+		gotKeys[item.Key] = item.Value
+	}
+	for _, want := range wantEnv {
+		if gotKeys[want.Key] != want.Value {
+			t.Fatalf("missing or mismatched legacy mount env %s: got %q, want %q (all=%v)", want.Key, gotKeys[want.Key], want.Value, updatedEnvVars)
+		}
 	}
 }

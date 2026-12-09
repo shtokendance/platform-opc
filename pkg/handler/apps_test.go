@@ -4,9 +4,11 @@ import (
 	"archive/zip"
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"mime/multipart"
 	"net"
 	"net/http"
@@ -14,6 +16,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -124,7 +127,7 @@ func TestHandler_CheckSlug(t *testing.T) {
 	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
 		t.Fatalf("unmarshal response: %v", err)
 	}
-	if !resp.Available || resp.AppURL != "http://test-app.apps.opc.intra" || resp.SkillName != "app-test-app" {
+	if !resp.Available || resp.AppURL != "http://test-app.apps.opc.intra" {
 		t.Errorf("unexpected check-slug resp: %+v", resp)
 	}
 
@@ -527,10 +530,15 @@ func TestHandler_AppVersionsUpgradeDownloadAndRollback(t *testing.T) {
 		release := &model.AppDeploymentVersion{
 			AppSlug: "order-portal", Version: version, Status: model.AppStatusRunning,
 			ContainerPort: 8080, CaproverVersion: version, DeployedImageName: fmt.Sprintf("img-captain-order-portal:%d", version),
-			APIsSummaryJSON: "[]", PagesSummaryJSON: "[]",
+			APIsSummaryJSON: "[]", PagesSummaryJSON: "[]", DeliveryRevision: uuid.New(),
+			AppConfigJSON: fmt.Sprintf(`[{"key":"DB_NAME","value":"orders"},{"key":"APP_MODE","value":"v%d"}]`, version),
 		}
-		if err := h.archivePublishArtifacts(t.Context(), h.resolveArtifactStore(t.Context()), release, fmt.Sprintf("apps/order-portal/v%d", version), nil, []byte(tar), zipV1); err != nil {
+		if err := h.archivePublishArtifacts(t.Context(), h.resolveArtifactStore(t.Context()), release, fmt.Sprintf("apps/order-portal/v%d", version), nil, []byte(tar), []byte(`{"format":1,"contract":{}}`)); err != nil {
 			t.Fatal(err)
+		}
+		if version == 1 {
+			release.SkillZipObjectKey = "historical/missing-skill.zip"
+			release.SkillZipSHA256 = fmt.Sprintf("%x", sha256.Sum256(zipV1))
 		}
 		if err := h.storage.CreateAppVersion(t.Context(), release); err != nil {
 			t.Fatal(err)
@@ -544,12 +552,6 @@ func TestHandler_AppVersionsUpgradeDownloadAndRollback(t *testing.T) {
 	if wTar.Code != http.StatusOK || wTar.Body.String() != "tar-bytes-v1" {
 		t.Fatalf("download v1 app.tar mismatch: code=%d body=%q", wTar.Code, wTar.Body.String())
 	}
-	wZip := httptest.NewRecorder()
-	r.ServeHTTP(wZip, httptest.NewRequest("GET", "/api/v1/apps/order-portal/versions/1/artifacts/skill.zip", nil))
-	if wZip.Code != http.StatusOK || !bytes.Equal(wZip.Body.Bytes(), zipV1) {
-		t.Fatalf("download v1 skill.zip mismatch: code=%d len=%d", wZip.Code, wZip.Body.Len())
-	}
-
 	rbBody, _ := json.Marshal(RollbackAppVersionRequest{TargetVersion: 1, Reason: "rollback test"})
 	reqRB := httptest.NewRequest("POST", "/api/v1/apps/order-portal/rollback", bytes.NewReader(rbBody))
 	reqRB.Header.Set("Content-Type", "application/json")
@@ -573,6 +575,7 @@ func TestHandler_AppVersionsUpgradeDownloadAndRollback(t *testing.T) {
 	defer appProbeSrv.Close()
 	_ = h.storage.UpdateAppMetadata(t.Context(), "order-portal", map[string]interface{}{"app_url": appProbeSrv.URL})
 
+	var imageMissing, rebuilt atomic.Bool
 	capSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch {
@@ -581,7 +584,23 @@ func TestHandler_AppVersionsUpgradeDownloadAndRollback(t *testing.T) {
 		case strings.HasPrefix(req.URL.Path, "/api/v2/user/apps/appData/"):
 			if req.Method == "GET" {
 				_, _ = w.Write([]byte(`{"status":100,"data":{"isAppBuilding":false,"isBuildFailed":false,"logs":{"lines":["ready"]}}}`))
+			} else if imageMissing.Load() && req.Header.Get("Content-Type") == "application/json" {
+				_, _ = w.Write([]byte(`{"status":1100,"description":"fixture historical image is missing"}`))
 			} else {
+				if imageMissing.Load() && strings.HasPrefix(req.Header.Get("Content-Type"), "multipart/form-data") {
+					file, _, err := req.FormFile("sourceFile")
+					if err != nil {
+						t.Errorf("rollback must upload app.tar: %v", err)
+					} else {
+						data, err := io.ReadAll(file)
+						_ = file.Close()
+						if err != nil || string(data) != "tar-bytes-v1" {
+							t.Errorf("unexpected historical tar: %q (%v)", data, err)
+						} else {
+							rebuilt.Store(true)
+						}
+					}
+				}
 				_, _ = w.Write([]byte(`{"status":100,"data":{}}`))
 			}
 		default:
@@ -613,6 +632,39 @@ func TestHandler_AppVersionsUpgradeDownloadAndRollback(t *testing.T) {
 	if !rbResp.OK || rbResp.CurrentVersion != 1 || rbResp.RollbackMode != "image_switch" {
 		t.Fatalf("unexpected rollback response: %+v", rbResp)
 	}
+
+	newer, err := h.storage.GetAppVersion(t.Context(), "order-portal", 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := h.storage.ActivateAppVersion(t.Context(), newer, "", "", false); err != nil {
+		t.Fatal(err)
+	}
+	imageMissing.Store(true)
+	reqRebuild := httptest.NewRequest(http.MethodPost, "/api/v1/apps/order-portal/rollback", bytes.NewReader(rbBody))
+	reqRebuild.Header.Set("Content-Type", "application/json")
+	wRebuild := httptest.NewRecorder()
+	r.ServeHTTP(wRebuild, reqRebuild)
+	if err := json.Unmarshal(wRebuild.Body.Bytes(), &rbResp); err != nil || wRebuild.Code != http.StatusOK ||
+		!rebuilt.Load() || rbResp.CurrentVersion != 1 || rbResp.RollbackMode != "minio_tar_rebuild" {
+		t.Fatalf("rebuild rollback requires only the historical app archive: %s (%v)", wRebuild.Body, err)
+	}
+	if err := h.storage.ActivateAppVersion(t.Context(), newer, "", "", false); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.storage.UpdateAppMetadata(t.Context(), "order-portal", map[string]interface{}{
+		"app_config_json": `[{"key":"DB_NAME","value":"replacement_orders"}]`,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	reqDifferentData := httptest.NewRequest(http.MethodPost, "/api/v1/apps/order-portal/rollback", bytes.NewReader(rbBody))
+	reqDifferentData.Header.Set("Content-Type", "application/json")
+	wDifferentData := httptest.NewRecorder()
+	r.ServeHTTP(wDifferentData, reqDifferentData)
+	if wDifferentData.Code != http.StatusConflict || !strings.Contains(wDifferentData.Body.String(), "DB_NAME") {
+		t.Fatalf("rollback must preserve the current database binding: %d %s", wDifferentData.Code, wDifferentData.Body)
+	}
+	imageMissing.Store(false)
 
 	// 6. Test Storage Endpoints with simulated Docker unix socket
 	sockDir, err := os.MkdirTemp("/tmp", "opc-sock-")

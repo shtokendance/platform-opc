@@ -38,11 +38,27 @@ func editRuntimeConfig(current []model.AppConfigItem, changes map[string]string)
 	})
 	updates := make(map[string]string)
 	for key, value := range changes {
+		if strings.ContainsRune(value, 0) {
+			return nil, nil, fmt.Errorf("请为配置 %s 填写有效值", key)
+		}
 		i := slices.IndexFunc(next, func(item model.AppConfigItem) bool { return item.Key == key })
-		if i < 0 || !editableRuntimeItem(next[i]) {
+		if i < 0 {
+			if !appEnvName.MatchString(key) {
+				return nil, nil, fmt.Errorf("配置名称 %s 无效，只能包含字母、数字和下划线且不能以数字开头", key)
+			}
+			next = append(next, model.AppConfigItem{
+				Key:         key,
+				Value:       value,
+				ValueSource: "manual",
+				HasValue:    value != "",
+			})
+			updates[key] = value
+			continue
+		}
+		if !editableRuntimeItem(next[i]) {
 			return nil, nil, fmt.Errorf("配置 %s 需要通过更新向导修改", key)
 		}
-		if strings.ContainsRune(value, 0) || (next[i].Required && strings.TrimSpace(value) == "") {
+		if next[i].Required && strings.TrimSpace(value) == "" {
 			return nil, nil, fmt.Errorf("请为配置 %s 填写有效值", key)
 		}
 		if next[i].Value != value || next[i].ResourceID != "" {

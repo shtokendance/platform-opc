@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"maps"
 	"net/http"
 	"net/url"
 	"sort"
@@ -36,6 +37,7 @@ import (
 	"weknora-tokendance/pkg/kbridge"
 	"weknora-tokendance/pkg/model"
 	"weknora-tokendance/pkg/storage"
+	"weknora-tokendance/pkg/syncer"
 	"weknora-tokendance/pkg/wecom"
 
 	"github.com/gin-gonic/gin"
@@ -87,6 +89,7 @@ type wecomIdentityAPI interface {
 
 // accountCenterAPI 统一账户中心查询接口（*accountcenter.Client 满足）。
 type accountCenterAPI interface {
+	employeeDepartmentDirectory
 	GetUserByUnionNo(ctx context.Context, unionNo string) (*accountcenter.SysUser, error)
 }
 
@@ -95,17 +98,19 @@ type IntegrationHandler struct {
 	cfg      *config.Config
 	wecom    wecomIdentityAPI
 	ac       accountCenterAPI
+	syncer   *syncer.Syncer
 	storage  *storage.Storage
 	identity *identity.Service
 }
 
 // NewIntegrationHandler 组装认证接口组处理器。wecomClient/acClient 接受满足接口的
 // 实现（生产传入 *wecom.Client / *accountcenter.Client，测试可注入假企微/假账户中心）。
-func NewIntegrationHandler(cfg *config.Config, wecomClient wecomIdentityAPI, acClient accountCenterAPI, s *storage.Storage) *IntegrationHandler {
+func NewIntegrationHandler(cfg *config.Config, wecomClient wecomIdentityAPI, acClient accountCenterAPI, s *storage.Storage, departments *syncer.Syncer) *IntegrationHandler {
 	return &IntegrationHandler{
 		cfg:      cfg,
 		wecom:    wecomClient,
 		ac:       acClient,
+		syncer:   departments,
 		storage:  s,
 		identity: identity.NewService(s),
 	}
@@ -425,25 +430,11 @@ func (h *IntegrationHandler) issueWorkTokens(c *gin.Context, ctx context.Context
 		h.deny(c, http.StatusInternalServerError, errCodeInternal, "list entitlements failed", "client:"+txn.ClientID, auditTxnDetail(txn))
 		return
 	}
-	email, displayName, wecomID := h.resolveKnowledgeUserProfile(ctx, link.KnowledgeUserID)
+	employee := h.resolveWorkEmployeeProfile(ctx, link)
 	now := time.Now()
 	sessionID := uuid.NewString()
 	familyID := uuid.NewString()
-	accessJWT, err := h.signAccessJWT(map[string]interface{}{
-		"sub":      *txn.IdentityLinkID,
-		"sid":      sessionID,
-		"aud":      audienceWork,
-		"type":     "access",
-		"exp":      now.Add(accessTokenTTL).Unix(),
-		"iat":      now.Unix(),
-		"jti":      uuid.NewString(),
-		"wecom_id": wecomID,
-		"user_id":  wecomID,
-		"email":    email,
-		"name":     displayName,
-		"team_id":  "workopc",
-		"app":      "workopc",
-	})
+	accessJWT, err := h.signAccessJWT(workAccessClaims(employee, link.ID, sessionID, now))
 	if err != nil {
 		h.deny(c, http.StatusInternalServerError, errCodeInternal, "sign access token failed", "client:"+txn.ClientID, auditTxnDetail(txn))
 		return
@@ -484,8 +475,6 @@ func (h *IntegrationHandler) issueWorkTokens(c *gin.Context, ctx context.Context
 	// 目录形态（旧发布链路已随 WORK-RESOURCES-001/BND-010 删除）。
 	// subject/spaces/authz_version 同包进响应：work 客户端据其渲染企业
 	// 区并初始化上下文（fake 平台一贯带这些字段，真平台此前漏发）。
-	// 真实姓名/邮箱取自 knowledge 用户行（与 code-exchange 同一来源），
-	// work 客户端据此在企业区展示企业身份；解析失败留空串。
 	tenantSet := make(map[string]struct{}, len(ents))
 	capSet := make(map[string]struct{}, len(ents))
 	authzVersion := int64(0)
@@ -524,7 +513,7 @@ func (h *IntegrationHandler) issueWorkTokens(c *gin.Context, ctx context.Context
 		"expires_in_s": int(accessTokenTTL.Seconds()),
 	}, c)
 
-	c.JSON(http.StatusOK, gin.H{
+	response := gin.H{
 		"access_token":  accessJWT,
 		"refresh_token": refreshJWT,
 		"expires_in":    int(accessTokenTTL.Seconds()),
@@ -533,12 +522,11 @@ func (h *IntegrationHandler) issueWorkTokens(c *gin.Context, ctx context.Context
 		"spaces_detail": h.resolveSpacesDetail(ctx, tenants),
 		"authz_version": authzVersion,
 		"capabilities":  capabilities,
-		"email":         email,
-		"name":          displayName,
-		"wecom_id":      wecomID,
 		"tenant":        tenant,
 		"tenants":       tenants,
-	})
+	}
+	maps.Copy(response, employee.claims())
+	c.JSON(http.StatusOK, response)
 }
 
 // issueExchangeToken 为 code-backend 受众签发一次性兑换材料（120s，
@@ -654,23 +642,9 @@ func (h *IntegrationHandler) Refresh(c *gin.Context) {
 }
 
 func (h *IntegrationHandler) rotateRefresh(c *gin.Context, ctx context.Context, session *model.Session, link *model.IdentityLink, ents []model.ManagedEntitlement, sub string) {
-	email, displayName, wecomID := h.resolveKnowledgeUserProfile(ctx, link.KnowledgeUserID)
+	employee := h.resolveWorkEmployeeProfile(ctx, link)
 	now := time.Now()
-	accessJWT, err := h.signAccessJWT(map[string]interface{}{
-		"sub":      session.IdentityLinkID,
-		"sid":      session.SessionID,
-		"aud":      audienceWork,
-		"type":     "access",
-		"exp":      now.Add(accessTokenTTL).Unix(),
-		"iat":      now.Unix(),
-		"jti":      uuid.NewString(),
-		"wecom_id": wecomID,
-		"user_id":  wecomID,
-		"email":    email,
-		"name":     displayName,
-		"team_id":  "workopc",
-		"app":      "workopc",
-	})
+	accessJWT, err := h.signAccessJWT(workAccessClaims(employee, session.IdentityLinkID, session.SessionID, now))
 	if err != nil {
 		h.deny(c, http.StatusInternalServerError, errCodeInternal, "sign access token failed", session.IdentityLinkID, auditSessionDetail(session))
 		return
@@ -731,7 +705,7 @@ func (h *IntegrationHandler) rotateRefresh(c *gin.Context, ctx context.Context, 
 		tenant = tenants[0]
 	}
 
-	c.JSON(http.StatusOK, gin.H{
+	response := gin.H{
 		"access_token":  accessJWT,
 		"refresh_token": refreshJWT,
 		"expires_in":    int(accessTokenTTL.Seconds()),
@@ -740,12 +714,11 @@ func (h *IntegrationHandler) rotateRefresh(c *gin.Context, ctx context.Context, 
 		"spaces_detail": h.resolveSpacesDetail(ctx, tenants),
 		"authz_version": authzVersion,
 		"capabilities":  capabilities,
-		"email":         email,
-		"name":          displayName,
-		"wecom_id":      wecomID,
 		"tenant":        tenant,
 		"tenants":       tenants,
-	})
+	}
+	maps.Copy(response, employee.claims())
+	c.JSON(http.StatusOK, response)
 }
 
 // revokeFamilyForReuse refresh 复用检测：历史 verifier 被呈上即撤销整个 family。
@@ -915,17 +888,32 @@ func (h *IntegrationHandler) Session(c *gin.Context) {
 		"session_id": sid,
 	}, c)
 
-	_, _, wecomID := h.resolveKnowledgeUserProfile(ctx, link.KnowledgeUserID)
-
-	c.JSON(http.StatusOK, gin.H{
+	employee := h.resolveWorkEmployeeProfile(ctx, link)
+	response := gin.H{
 		"identity_link_id": link.ID,
 		"subject":          link.ImmutableSubject,
-		"wecom_id":         wecomID,
 		"spaces":           spaces,
 		"spaces_detail":    h.resolveSpacesDetail(ctx, spaces),
 		"authz_version":    authzVersion,
 		"capabilities":     capabilities,
-	})
+	}
+	maps.Copy(response, employee.claims())
+	c.JSON(http.StatusOK, response)
+}
+
+func workAccessClaims(employee employeeProfile, identityLinkID, sessionID string, now time.Time) jwt.MapClaims {
+	claims := employee.claims()
+	claims["sub"] = identityLinkID
+	claims["sid"] = sessionID
+	claims["aud"] = audienceWork
+	claims["type"] = "access"
+	claims["exp"] = now.Add(accessTokenTTL).Unix()
+	claims["iat"] = now.Unix()
+	claims["jti"] = uuid.NewString()
+	claims["user_id"] = employee.wecomID
+	claims["team_id"] = "workopc"
+	claims["app"] = "workopc"
+	return claims
 }
 
 func (h *IntegrationHandler) resolveKnowledgeUserProfile(ctx context.Context, knowledgeUserID string) (string, string, string) {
@@ -936,16 +924,8 @@ func (h *IntegrationHandler) resolveKnowledgeUserProfile(ctx context.Context, kn
 	if err != nil || ku == nil {
 		return "", "", ""
 	}
-	wecomID := ""
-	if strings.TrimSpace(ku.Preferences) != "" {
-		var prefs map[string]interface{}
-		if json.Unmarshal([]byte(ku.Preferences), &prefs) == nil {
-			if v, ok := prefs["wecom_userid"].(string); ok {
-				wecomID = strings.TrimSpace(v)
-			}
-		}
-	}
-	return ku.Email, ku.Username, wecomID
+	employee := employeeProfileFromKnowledge(ku)
+	return employee.email, employee.name, employee.wecomID
 }
 
 // ---------- POST /integration/v1/auth/code-exchange ----------
