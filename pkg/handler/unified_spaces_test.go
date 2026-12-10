@@ -3,6 +3,7 @@ package handler
 import (
 	"net/http"
 	"testing"
+	"time"
 
 	"github.com/gin-gonic/gin"
 )
@@ -169,5 +170,64 @@ func TestUnifiedSpace_MCPListAllSpacesIncludesTenantAndDedupesShared(t *testing.
 	svc := services2[0].(map[string]interface{})
 	if svc["tenant_id"] != "1001" || svc["source_tenant_id"] != "1001" {
 		t.Fatalf("deduped mcp = %v", svc)
+	}
+}
+
+func TestUnifiedSpace_SearchAllSpacesToleratesSlowKB(t *testing.T) {
+	prevTimeout := allSpacesPerKBTimeout
+	allSpacesPerKBTimeout = 120 * time.Millisecond
+	t.Cleanup(func() {
+		allSpacesPerKBTimeout = prevTimeout
+	})
+
+	fake := newFakeKnowledge()
+	fake.sharedKBsByTenant = map[string][]map[string]interface{}{}
+	fake.kbListByTenant["1001"] = []map[string]interface{}{
+		{"id": "kb-fast", "name": "快速库"},
+		{"id": "kb-slow", "name": "慢速库"},
+	}
+	fake.searchHitsByKB = map[string][]map[string]interface{}{
+		"kb-fast": {{"id": "chunk-fast", "knowledge_id": "kn-fast", "knowledge_title": "门店清单", "content": "沃尔玛", "score": 0.95}},
+		"kb-slow": {{"id": "chunk-slow", "knowledge_id": "kn-slow", "knowledge_title": "慢文档", "content": "slow", "score": 0.5}},
+	}
+	fake.searchDelayByKB = map[string]time.Duration{
+		"kb-slow": 800 * time.Millisecond,
+	}
+
+	r, s, _ := setupKnowledgeEnv(t, fake)
+	link := seedKnowledgeSubject(t, s, "subj-slow-kb", "ku-slow-kb", "1001")
+	seedTenantRow(t, s, 1001, "测试空间")
+
+	started := time.Now()
+	w := doPostJSON(t, r, "/integration/v1/knowledge/search", gin.H{
+		"all_spaces":     true,
+		"include_shared": true,
+		"query":          "沃尔玛",
+	}, platformAccessHeaders(t, s, link.ID))
+	elapsed := time.Since(started)
+	if w.Code != http.StatusOK {
+		t.Fatalf("expected 200 partial results despite slow KB, got %d: %s", w.Code, w.Body.String())
+	}
+	if elapsed >= 600*time.Millisecond {
+		t.Fatalf("expected per-KB timeout to finish under 600ms, took %s", elapsed)
+	}
+	body := decodeBody(t, w)
+	results := body["results"].([]interface{})
+	if len(results) != 1 || results[0].(map[string]interface{})["knowledge_id"] != "kn-fast" {
+		t.Fatalf("unexpected results = %v", results)
+	}
+
+	fake.mu.Lock()
+	fake.kbListByTenant["1001"] = []map[string]interface{}{
+		{"id": "kb-slow", "name": "慢速库"},
+	}
+	fake.mu.Unlock()
+	wAllTimeout := doPostJSON(t, r, "/integration/v1/knowledge/search", gin.H{
+		"all_spaces":     true,
+		"include_shared": true,
+		"query":          "沃尔玛",
+	}, platformAccessHeaders(t, s, link.ID))
+	if wAllTimeout.Code != http.StatusGatewayTimeout {
+		t.Fatalf("expected 504 when all KBs time out, got %d: %s", wAllTimeout.Code, wAllTimeout.Body.String())
 	}
 }

@@ -52,10 +52,12 @@ type fakeKnowledge struct {
 	kbStatus          map[string]int // tenant → 强制状态码（请求失败注入）
 
 	// hybrid-search 检索。
-	searchHits   []map[string]interface{}
-	searchStatus int
-	searchDelay  time.Duration
-	searchAuth   string
+	searchHits      []map[string]interface{}
+	searchHitsByKB  map[string][]map[string]interface{}
+	searchStatus    int
+	searchDelay     time.Duration
+	searchDelayByKB map[string]time.Duration
+	searchAuth      string
 	searchBody   string
 	searchTenant string
 
@@ -202,16 +204,27 @@ func (f *fakeKnowledge) handleKBList(w http.ResponseWriter, r *http.Request) {
 }
 
 func (f *fakeKnowledge) handleHybridSearch(w http.ResponseWriter, r *http.Request) {
+	kbID := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/api/v1/knowledge-bases/"), "/hybrid-search")
 	f.mu.Lock()
 	f.searchAuth = r.Header.Get("Authorization")
 	f.searchTenant = bearerTenant(r)
 	body, _ := io.ReadAll(r.Body)
 	f.searchBody = string(body)
 	hits, status, delay := f.searchHits, f.searchStatus, f.searchDelay
+	if perHits, ok := f.searchHitsByKB[kbID]; ok {
+		hits = perHits
+	}
+	if perDelay, ok := f.searchDelayByKB[kbID]; ok {
+		delay = perDelay
+	}
 	f.requestLog = append(f.requestLog, "hybrid-search tenant="+f.searchTenant)
 	f.mu.Unlock()
 	if delay > 0 {
-		time.Sleep(delay)
+		select {
+		case <-time.After(delay):
+		case <-r.Context().Done():
+			return
+		}
 	}
 	if status != http.StatusOK {
 		writeFakeKnowledgeError(w, status, "SPACE_FORBIDDEN", "kb access denied")
