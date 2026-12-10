@@ -26,6 +26,10 @@ import (
 // 生产固定 15s；测试可临时改小构造超时场景（包内单测，非并发用例）。
 var upstreamTimeout = 15 * time.Second
 
+// mcpInvokeTimeout MCP 透传调用/审批执行超时：下游 MCP 工具（如慢查询）可能超过 15s，
+// 放宽到 90s 以避免网关提前掐断返回 502。
+var mcpInvokeTimeout = 90 * time.Second
+
 // 归档下载独立预算（BND-105/INT-105）：总预算 120s、连接/无进度等待 ≤15s，
 // 不复用元数据的 15s 超时（避免误杀大包）。测试可临时改小构造超时场景。
 var (
@@ -62,6 +66,8 @@ type knowledgeUpstream struct {
 	baseURL string
 	// client 元数据/检索用：整体 15s 超时。
 	client *http.Client
+	// mcpClient MCP 透传专用：90s 超时，兼容慢查询 MCP 工具执行。
+	mcpClient *http.Client
 	// downloadClient 归档下载专用：无整体 Timeout（总预算由调用方 ctx 控），
 	// 首包/连接等待 15s；传输层读 idle 由 idleReader 兜底。
 	downloadClient *http.Client
@@ -71,6 +77,14 @@ type knowledgeUpstream struct {
 // 装配环境前替换以构造超时场景）。
 var newMetadataClient = func() *http.Client {
 	return &http.Client{Timeout: upstreamTimeout}
+}
+
+var newMCPClient = func() *http.Client {
+	timeout := mcpInvokeTimeout
+	if upstreamTimeout < 15*time.Second && upstreamTimeout < timeout {
+		timeout = upstreamTimeout
+	}
+	return &http.Client{Timeout: timeout}
 }
 
 // newDownloadClient 构造归档下载专用 client：首包/连接等待
@@ -88,6 +102,7 @@ func newKnowledgeUpstream(baseURL string) *knowledgeUpstream {
 	return &knowledgeUpstream{
 		baseURL:        strings.TrimRight(baseURL, "/"),
 		client:         newMetadataClient(),
+		mcpClient:      newMCPClient(),
 		downloadClient: newDownloadClient(),
 	}
 }
@@ -118,7 +133,11 @@ func (u *knowledgeUpstream) invoke(ctx context.Context, method, path, bearer, te
 }
 
 func (u *knowledgeUpstream) invokeOnce(req *http.Request) (json.RawMessage, error) {
-	resp, err := u.client.Do(req)
+	cli := u.mcpClient
+	if cli == nil {
+		cli = u.client
+	}
+	resp, err := cli.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", errUpstreamUnavailable, err)
 	}
@@ -176,7 +195,11 @@ func (u *knowledgeUpstream) invokePassthrough(ctx context.Context, method, path,
 	for k, v := range extra {
 		req.Header.Set(k, v)
 	}
-	resp, err := u.client.Do(req)
+	cli := u.mcpClient
+	if cli == nil {
+		cli = u.client
+	}
+	resp, err := cli.Do(req)
 	if err != nil {
 		return 0, nil, fmt.Errorf("%w: %v", errUpstreamUnavailable, err)
 	}
@@ -204,7 +227,11 @@ func (u *knowledgeUpstream) invokeRaw(ctx context.Context, method, path, bearer,
 	if tenantID != "" {
 		req.Header.Set("X-Tenant-ID", tenantID)
 	}
-	resp, err := u.client.Do(req)
+	cli := u.mcpClient
+	if cli == nil {
+		cli = u.client
+	}
+	resp, err := cli.Do(req)
 	if err != nil {
 		return nil, nil, 0, fmt.Errorf("%w: %v", errUpstreamUnavailable, err)
 	}
