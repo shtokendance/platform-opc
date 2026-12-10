@@ -3,6 +3,7 @@ package handler
 import (
 	"archive/tar"
 	"bytes"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"mime/multipart"
@@ -262,5 +263,115 @@ func TestExpiredAppReservationCanBeReclaimed(t *testing.T) {
 	app, err := h.storage.GetAppBySlug(t.Context(), first.Slug)
 	if err != nil || app.ID != second.ID || app.ID == first.ID {
 		t.Fatalf("reclaimed draft has wrong identity: %#v %v", app, err)
+	}
+}
+
+func TestSaveAppDeliveryRevisionOptionalSkillZip(t *testing.T) {
+	h, router := setupTestAppHandler(t)
+	asOwner := func(handler gin.HandlerFunc) gin.HandlerFunc {
+		return func(c *gin.Context) {
+			c.Set(appOwnerKey, "owner-1")
+			handler(c)
+		}
+	}
+	router.POST("/reserve", asOwner(h.CheckSlug))
+	router.POST("/archive", asOwner(h.SaveAppDeliveryRevision))
+
+	slug := "compat-app"
+	reservationID := uuid.NewString()
+	reserveReq := httptest.NewRequest(http.MethodPost, "/reserve", strings.NewReader(`{"slug":"`+slug+`","name":"Compat App","reservation_id":"`+reservationID+`"}`))
+	reserveReq.Header.Set("Content-Type", "application/json")
+	reserveResp := httptest.NewRecorder()
+	router.ServeHTTP(reserveResp, reserveReq)
+	if reserveResp.Code != http.StatusOK || !strings.Contains(reserveResp.Body.String(), `"available":true`) {
+		t.Fatalf("reserve failed: %d %s", reserveResp.Code, reserveResp.Body)
+	}
+
+	var source bytes.Buffer
+	tw := tar.NewWriter(&source)
+	df := []byte("FROM node:20-alpine\nEXPOSE 8080\nCMD [\"node\",\"server.js\"]\n")
+	if err := tw.WriteHeader(&tar.Header{Name: "Dockerfile", Mode: 0644, Size: int64(len(df))}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tw.Write(df); err != nil {
+		t.Fatal(err)
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	plan := fmt.Sprintf(`{"format":1,"slug":%q,"base_version":0,"summary":"delivery","contract":{"slug":%q,"runtime":{"port":8080},"storage_mounts":[],"data_plan":{"strategy":"initialize","summary":"empty app","recovery":"no initial data"}},"files":[]}`, slug, slug)
+
+	postArchive := func(rev string, skill []byte) *httptest.ResponseRecorder {
+		var payload bytes.Buffer
+		writer := multipart.NewWriter(&payload)
+		for k, v := range map[string]string{
+			"slug":           slug,
+			"revision":       rev,
+			"reservation_id": reservationID,
+		} {
+			if err := writer.WriteField(k, v); err != nil {
+				t.Fatal(err)
+			}
+		}
+		files := map[string][]byte{
+			"delivery_plan": []byte(plan),
+			"app_tar":       source.Bytes(),
+		}
+		if skill != nil {
+			files["skill_zip"] = skill
+		}
+		for field, data := range files {
+			part, err := writer.CreateFormFile(field, field)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := part.Write(data); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := writer.Close(); err != nil {
+			t.Fatal(err)
+		}
+		req := httptest.NewRequest(http.MethodPost, "/archive", &payload)
+		req.Header.Set("Content-Type", writer.FormDataContentType())
+		resp := httptest.NewRecorder()
+		router.ServeHTTP(resp, req)
+		return resp
+	}
+
+	legacySkill := []byte("legacy skill zip")
+	expectedSkillSHA := fmt.Sprintf("%x", sha256.Sum256(legacySkill))
+	legacyRev := uuid.NewString()
+	resp1 := postArchive(legacyRev, legacySkill)
+	if resp1.Code != http.StatusCreated {
+		t.Fatalf("legacy archive failed: %d %s", resp1.Code, resp1.Body)
+	}
+	var receipt1 struct {
+		SkillZipSHA256 string `json:"skill_zip_sha256"`
+	}
+	if err := json.Unmarshal(resp1.Body.Bytes(), &receipt1); err != nil {
+		t.Fatal(err)
+	}
+	if receipt1.SkillZipSHA256 != expectedSkillSHA {
+		t.Fatalf("expected skill_zip_sha256 %q, got %q", expectedSkillSHA, receipt1.SkillZipSHA256)
+	}
+	resp1Retry := postArchive(legacyRev, legacySkill)
+	if resp1Retry.Code != http.StatusOK {
+		t.Fatalf("legacy idempotent retry failed: %d %s", resp1Retry.Code, resp1Retry.Body)
+	}
+
+	modernRev := uuid.NewString()
+	resp2 := postArchive(modernRev, nil)
+	if resp2.Code != http.StatusCreated {
+		t.Fatalf("modern archive failed: %d %s", resp2.Code, resp2.Body)
+	}
+	var receipt2 struct {
+		SkillZipSHA256 string `json:"skill_zip_sha256"`
+	}
+	if err := json.Unmarshal(resp2.Body.Bytes(), &receipt2); err != nil {
+		t.Fatal(err)
+	}
+	if receipt2.SkillZipSHA256 != "" {
+		t.Fatalf("expected empty skill_zip_sha256 when omitted, got %q", receipt2.SkillZipSHA256)
 	}
 }
