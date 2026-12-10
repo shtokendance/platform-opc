@@ -43,6 +43,26 @@ func readDeliveryUpload(c *gin.Context, field string, limit int64) ([]byte, erro
 	return data, nil
 }
 
+func readOptionalDeliveryUpload(c *gin.Context, field string, limit int64) ([]byte, error) {
+	header, err := c.FormFile(field)
+	if errors.Is(err, http.ErrMissingFile) {
+		return nil, nil
+	}
+	if err != nil || header.Size == 0 || header.Size > limit {
+		return nil, fmt.Errorf("missing or oversized %s", field)
+	}
+	f, err := header.Open()
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	data, err := io.ReadAll(io.LimitReader(f, limit+1))
+	if err != nil || int64(len(data)) > limit {
+		return nil, fmt.Errorf("could not read %s", field)
+	}
+	return data, nil
+}
+
 func (h *Handler) SaveAppDeliveryRevision(c *gin.Context) {
 	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 256<<20)
 	defer func() {
@@ -76,6 +96,11 @@ func (h *Handler) SaveAppDeliveryRevision(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
+	skill, err := readOptionalDeliveryUpload(c, "skill_zip", 8<<20)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
 	var header struct {
 		BaseVersion int `json:"base_version"`
 		Contract    struct {
@@ -97,16 +122,21 @@ func (h *Handler) SaveAppDeliveryRevision(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
+	skillSHA := ""
+	if len(skill) > 0 {
+		skillSHA = fmt.Sprintf("%x", sha256.Sum256(skill))
+	}
 	revision := appDeliveryRevision{
 		Owner: owner, Slug: slug, ID: id, BaseVersion: header.BaseVersion,
-		AppSHA:  fmt.Sprintf("%x", sha256.Sum256(app)),
-		PlanSHA: fmt.Sprintf("%x", sha256.Sum256(plan)),
+		AppSHA:   fmt.Sprintf("%x", sha256.Sum256(app)),
+		SkillSHA: skillSHA,
+		PlanSHA:  fmt.Sprintf("%x", sha256.Sum256(plan)),
 	}
 	db := h.storage.DeployDB().WithContext(ctx)
 	result := db.Where("owner = ? AND slug = ? AND id = ?", owner, slug, id)
 	var saved appDeliveryRevision
 	if err := result.First(&saved).Error; err == nil {
-		if saved.AppSHA != revision.AppSHA || saved.PlanSHA != revision.PlanSHA {
+		if saved.AppSHA != revision.AppSHA || saved.SkillSHA != revision.SkillSHA || saved.PlanSHA != revision.PlanSHA {
 			c.JSON(http.StatusConflict, gin.H{"error": "delivery revision already has different artifacts"})
 			return
 		}
