@@ -34,6 +34,10 @@ platform-opc/
 生产环境制品、镜像与服务名均统一命名为 **`platform-opc`**。详细的生产部署操作、密钥生成、数据库前置准备与 Nginx 反向代理配置，请参考文档：
 👉 [Platform-OPC 生产环境部署标准作业程序 (SOP)](docs/deploy/SOP.md)
 
+### WorkOPC MCP 直连
+
+WorkOPC 请求 MCP 目录时使用 `include_connection=true` 获取当前用户可见服务的原始 HTTPS 地址和传输类型。插件支持 Streamable HTTP 和 SSE。`NAV_MCP_GATEWAY_URL` 标识可以接收 WorkOPC 登录 JWT 的 AI Gateway 地址，例如 `https://opc-mcp-admin.benlai.com/mcp-gateway`。路由 JWT 鉴权、可用工具以及转给上游 MCP 的业务 Header 由 AI Gateway 管理员配置。
+
 ### 为应用配置持久卷
 
 先更新 Deploy-OPC，再更新 Platform-OPC 和 dsh-plugin-opc。当前分配在 Deploy 所在的 Swarm 节点完成，应用固定调度到该节点。

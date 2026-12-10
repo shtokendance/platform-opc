@@ -31,7 +31,7 @@ func (h *MCPHandler) tenantDisplayName(ctx context.Context, tenantID string) str
 	return tenantID
 }
 
-func (h *MCPHandler) fetchTenantServices(ctx context.Context, token, tenant string, includeSchema bool) ([]map[string]interface{}, error) {
+func (h *MCPHandler) fetchTenantServices(ctx context.Context, token, tenant string, includeSchema, includeConnection bool) ([]map[string]interface{}, error) {
 	raw, err := h.upstream.invoke(ctx, http.MethodGet, "/api/v1/integration/mcp/services?actor_kind="+mcpActorKindUser, token, tenant, nil)
 	if err != nil {
 		return nil, err
@@ -89,10 +89,15 @@ func (h *MCPHandler) fetchTenantServices(ctx context.Context, token, tenant stri
 			}
 		}
 	}
+	if includeConnection {
+		for _, service := range catalog.Services {
+			h.addMCPConnection(ctx, tenant, service)
+		}
+	}
 	return catalog.Services, nil
 }
 
-func (h *MCPHandler) listAllSpaceServices(c *gin.Context, sess *accessSession, includeSchema bool) {
+func (h *MCPHandler) listAllSpaceServices(c *gin.Context, sess *accessSession, includeSchema, includeConnection bool) {
 	ctx, cancel := context.WithTimeout(c.Request.Context(), 15*time.Second)
 	defer cancel()
 	tenants, err := entitledTenants(ctx, h.storage, sess.link)
@@ -119,7 +124,7 @@ func (h *MCPHandler) listAllSpaceServices(c *gin.Context, sess *accessSession, i
 			failures = append(failures, tenantFailure{TenantID: tenant, Code: bridgeFailureCode(terr)})
 			continue
 		}
-		list, lerr := h.fetchTenantServices(ctx, token, tenant, includeSchema)
+		list, lerr := h.fetchTenantServices(ctx, token, tenant, includeSchema, includeConnection)
 		if lerr != nil {
 			var uerr *upstreamError
 			code := errCodeUpstreamUnavailable
@@ -178,26 +183,32 @@ func (h *MCPHandler) listAllSpaceServices(c *gin.Context, sess *accessSession, i
 		"failures":   len(failures),
 		"result":     "authorized-all-spaces",
 	})
-	c.JSON(http.StatusOK, gin.H{
+	response := gin.H{
 		"success":  true,
 		"complete": len(failures) == 0,
 		"failures": failures,
 		"data":     gin.H{"services": services},
-	})
+	}
+	if includeConnection {
+		response["direct_mcp"] = true
+	}
+	c.JSON(http.StatusOK, response)
 }
 
-// listServicesWithSchemas enriches only the policy-approved names, using the
-// same user's metadata snapshot. No database-wide catalog or credentials escape.
-func (h *MCPHandler) listServicesWithSchemas(c *gin.Context, token, tenant, subject string) {
+func (h *MCPHandler) listWorkspaceServices(c *gin.Context, token, tenant, subject string, includeSchema, includeConnection bool) {
 	ctx, cancel := context.WithTimeout(c.Request.Context(), 12*time.Second)
 	defer cancel()
-	services, err := h.fetchTenantServices(ctx, token, tenant, true)
+	services, err := h.fetchTenantServices(ctx, token, tenant, includeSchema, includeConnection)
 	if err != nil {
 		denyUpstream(c, err)
 		return
 	}
 	auditEvent(ctx, h.storage, subject, "integration.mcp.services", "GET "+c.FullPath(), integrationRequestID(c), map[string]interface{}{"tenant_id": tenant, "result": "authorized-schemas"})
-	c.JSON(http.StatusOK, gin.H{"success": true, "data": gin.H{"services": services}})
+	response := gin.H{"success": true, "data": gin.H{"services": services}}
+	if includeConnection {
+		response["direct_mcp"] = true
+	}
+	c.JSON(http.StatusOK, response)
 }
 
 // listServicesByServiceToken 服务 token（code 后端）查询受管 MCP 服务目录及工具 Schema。

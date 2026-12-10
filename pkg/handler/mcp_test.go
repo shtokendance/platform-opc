@@ -152,7 +152,7 @@ func setupMCPEnv(t *testing.T) (*gin.Engine, *storage.Storage, *fakeMCP) {
 
 	cfg := &config.Config{
 		Auth:    config.AuthConfig{Key: testAuthKey},
-		Admin:   config.AdminConfig{Key: testAdminKey},
+		Admin:   config.AdminConfig{Key: testAdminKey, Nav: config.NavConfig{MCPGatewayURL: "https://gateway.example/mcp-gateway"}},
 		Server:  config.ServerConfig{ServiceToken: "test-service-token"},
 		WeKnora: config.WeKnoraConfig{BaseURL: server.URL},
 		Bridge:  config.BridgeConfig{Key: testBridgeSecret},
@@ -640,6 +640,60 @@ func TestMCPServiceSchemas_OnlyEnrichAuthorizedTools(t *testing.T) {
 	rec = mcpTestClient(t, r, http.MethodGet, "/integration/v1/mcp/services?tenant=2001&include_schema=true", "", platformAccessHeaders(t, s, link.ID))
 	if rec.Code != http.StatusForbidden {
 		t.Fatalf("metadata revocation was not enforced: %d", rec.Code)
+	}
+}
+
+func TestMCPConnectionCatalogOnlyExposesAuthorizedEndpoints(t *testing.T) {
+	r, s, fake := setupMCPEnv(t)
+	link := seedKnowledgeSubject(t, s, "subj-1", "ku-1", "2001")
+	endpoints := map[string]string{
+		"holo": "https://gateway.example/mcp-gateway/online/holo/mcp", "external": "https://vendor.example/sse",
+		"lookalike": "https://gateway.example/mcp-gateway-other/mcp", "unsafe": "https://gateway.example/mcp-gateway/mcp?token=not-for-clients",
+		"hidden": "https://gateway.example/mcp-gateway/hidden/mcp", "outside": "https://gateway.example/mcp-gateway/../other/mcp",
+	}
+	for id, endpoint := range endpoints {
+		transport := "http-streamable"
+		if id == "external" {
+			transport = "sse"
+		}
+		if err := s.DB().Create(&model.WeKnoraMCPService{ID: id, TenantID: 2001, Enabled: true, URL: &endpoint, TransportType: transport, AuthConfig: `{"token":"server-credential"}`}).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	fake.routes["GET /api/v1/integration/mcp/services"] = fakeMCPResponse{http.StatusOK, `{"success":true,"data":{"services":[{"service_id":"holo","tools":[]},{"service_id":"external","tools":[]},{"service_id":"unsafe","tools":[]},{"service_id":"lookalike","tools":[]},{"service_id":"outside","tools":[]}]}}`}
+	rec := mcpTestClient(t, r, http.MethodGet, "/integration/v1/mcp/services?all_spaces=true&include_connection=true", "", platformAccessHeaders(t, s, link.ID))
+	var body struct {
+		Direct bool `json:"direct_mcp"`
+		Data   struct {
+			Services []struct {
+				ID         string `json:"service_id"`
+				Connection *struct {
+					URL        string `json:"url"`
+					Transport  string `json:"transport_type"`
+					WorkBearer bool   `json:"work_bearer"`
+				} `json:"connection"`
+			} `json:"services"`
+		} `json:"data"`
+	}
+	if rec.Code != http.StatusOK || json.Unmarshal(rec.Body.Bytes(), &body) != nil || !body.Direct || len(body.Data.Services) != 5 {
+		t.Fatalf("unexpected catalog status or direct capability: %d %s", rec.Code, rec.Body)
+	}
+	if strings.Contains(rec.Body.String(), "server-credential") || strings.Contains(rec.Body.String(), "not-for-clients") {
+		t.Fatal("catalog exposed a credential")
+	}
+	for _, service := range body.Data.Services {
+		if service.ID == "unsafe" {
+			if service.Connection != nil {
+				t.Fatal("credential-bearing URL exposed")
+			}
+			continue
+		}
+		if service.Connection == nil || service.Connection.URL != endpoints[service.ID] || service.Connection.WorkBearer != (service.ID == "holo") {
+			t.Fatalf("incorrect connection for %s: %+v", service.ID, service.Connection)
+		}
+		if service.ID == "external" && service.Connection.Transport != "sse" {
+			t.Fatal("missing configured SSE transport")
+		}
 	}
 }
 
