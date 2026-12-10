@@ -19,6 +19,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"weknora-tokendance/config"
@@ -610,6 +611,11 @@ func (h *KnowledgeHandler) tenantDisplayName(ctx context.Context, tenantID strin
 	return tenantID
 }
 
+var (
+	allSpacesSearchConcurrency = 6
+	allSpacesPerKBTimeout      = 4 * time.Second
+)
+
 func (h *KnowledgeHandler) searchAllSpaces(c *gin.Context, link *model.IdentityLink, req knowledgeSearchRequest, defaultLimit int) {
 	ctx, cancel := knowledgeRetryContext(c.Request.Context())
 	defer cancel()
@@ -702,26 +708,69 @@ func (h *KnowledgeHandler) searchAllSpaces(c *gin.Context, link *model.IdentityL
 		target kbTarget
 		hit    upstreamSearchHit
 	}
-	merged := make([]allSpaceHit, 0, defaultLimit)
-	for _, key := range order {
+	type kbSearchOutcome struct {
+		target kbTarget
+		hits   []upstreamSearchHit
+		err    error
+	}
+	outcomes := make([]kbSearchOutcome, len(order))
+	concurrency := allSpacesSearchConcurrency
+	if concurrency < 1 {
+		concurrency = 1
+	}
+	sem := make(chan struct{}, concurrency)
+	var wg sync.WaitGroup
+	for idx, key := range order {
 		target := deduped[key]
-		hits, serr := h.upstream.hybridSearch(ctx, target.token, target.accessTenant, target.kb.ID, upstreamBody)
-		if serr != nil {
-			if terminalKnowledgeUpstreamFailure(serr) {
-				denyUpstream(c, serr)
+		wg.Add(1)
+		go func(i int, tgt kbTarget) {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			kbCtx, kbCancel := context.WithTimeout(
+				context.WithValue(ctx, knowledgeRetryKey{}, &knowledgeRetryBudget{}),
+				allSpacesPerKBTimeout,
+			)
+			defer kbCancel()
+			hits, serr := h.upstream.hybridSearch(kbCtx, tgt.token, tgt.accessTenant, tgt.kb.ID, upstreamBody)
+			outcomes[i] = kbSearchOutcome{target: tgt, hits: hits, err: serr}
+		}(idx, target)
+	}
+	wg.Wait()
+
+	merged := make([]allSpaceHit, 0, defaultLimit)
+	succeeded := 0
+	var firstErr error
+	for _, out := range outcomes {
+		if out.err != nil {
+			var uerr *upstreamError
+			if errors.As(out.err, &uerr) && uerr.Code == errCodeUpstreamAuth {
+				denyUpstream(c, out.err)
 				return
 			}
-			var uerr *upstreamError
-			code := errCodeUpstreamUnavailable
-			if errors.As(serr, &uerr) {
-				code = uerr.Code
+			if firstErr == nil {
+				firstErr = out.err
 			}
-			failures = append(failures, tenantFailure{TenantID: target.accessTenant, Code: code})
+			code := errCodeUpstreamUnavailable
+			var nerr *knowledgeNetworkFailure
+			if errors.As(out.err, &nerr) && nerr.code != "" {
+				code = nerr.code
+			} else if errors.As(out.err, &uerr) && uerr.Code != "" {
+				code = uerr.Code
+			} else if errors.Is(out.err, context.DeadlineExceeded) {
+				code = errCodeUpstreamTimeout
+			}
+			failures = append(failures, tenantFailure{TenantID: out.target.accessTenant, Code: code})
 			continue
 		}
-		for _, hit := range hits {
-			merged = append(merged, allSpaceHit{target: target, hit: hit})
+		succeeded++
+		for _, hit := range out.hits {
+			merged = append(merged, allSpaceHit{target: out.target, hit: hit})
 		}
+	}
+	if len(order) > 0 && succeeded == 0 && firstErr != nil {
+		denyUpstream(c, firstErr)
+		return
 	}
 
 	sort.SliceStable(merged, func(i, j int) bool {
