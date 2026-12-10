@@ -323,8 +323,10 @@ func (h *MCPHandler) ListServices(c *gin.Context) {
 	if !ok {
 		return
 	}
+	includeSchema := c.Query("include_schema") == "true"
+	includeConnection := sess.claims["aud"] == audienceWork && c.Query("include_connection") == "true"
 	if c.Query("all_spaces") == "true" {
-		h.listAllSpaceServices(c, sess, c.Query("include_schema") == "true")
+		h.listAllSpaceServices(c, sess, includeSchema, includeConnection)
 		return
 	}
 	tenant, ok := h.resolveMCPTenant(c, sess, c.Query("tenant"))
@@ -338,8 +340,8 @@ func (h *MCPHandler) ListServices(c *gin.Context) {
 	if !ok {
 		return
 	}
-	if c.Query("include_schema") == "true" {
-		h.listServicesWithSchemas(c, token, tenant, sess.link.ImmutableSubject)
+	if includeSchema || includeConnection {
+		h.listWorkspaceServices(c, token, tenant, sess.link.ImmutableSubject, includeSchema, includeConnection)
 		return
 	}
 	h.proxy(c, http.MethodGet, "/api/v1/integration/mcp/services?actor_kind="+mcpActorKindUser, token, nil,
